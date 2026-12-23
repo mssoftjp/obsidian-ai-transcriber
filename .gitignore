@@ -103,3 +103,112 @@ agents.md
 
 # Local Git worktrees
 .worktrees/
+
+# Local agent state
+AGENTS.override.md
+.claude/settings.local.json
+.claude/worktrees/
+.t3/
+.aider*
+.codex/
+.mcp.json
+
+# Editors and local state
+.fleet/
+.history/
+.nova/
+.zed/
+*.code-workspace
+*.iml
+*.sublime-project
+*.sublime-workspace
+*~
+*.bak
+*.orig
+*.rej
+
+# Screenshots and recordings
+Screenshot 20*
+Screen Recording 20*
+スクリーンショット 20*
+画面収録 20*
+
+# Environment and local state
+.envrc
+.direnv/
+*.local
+*.local.*
+Local.xcconfig
+[Ss]ecrets.*
+secrets/
+.secrets/
+*.secret
+*.secrets
+*.token
+.netrc
+.pypirc
+credentials.json
+client_secret*.json
+service-account*.json
+GoogleService-Info.plist
+google-services.json
+id_rsa*
+id_ecdsa*
+id_ed25519*
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.cer
+*.crt
+*.der
+*.certSigningRequest
+*.mobileprovision
+*.provisionprofile
+*.keychain
+*.keychain-db
+*.keystore
+*.jks
+*.kdbx
+*.ovpn
+ExportOptions*.plist
+
+# Diagnostics, databases and caches
+/htmlcov/
+.coverage
+.nyc_output/
+*.lcov
+*.crash
+*.ips
+*.trace
+*.har
+*.pcap
+*.pcapng
+*.heapsnapshot
+*.cpuprofile
+*.dmp
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+.cache/
+*.temp
+~$*.docx
+~$*.xlsx
+~$*.pptx
+
+# Node.js and Obsidian
+.npm/
+.pnpm-store/
+.yarn/
+.eslintcache
+*.tsbuildinfo
+yarn-debug.log*
+yarn-error.log*
+/main.js
+*.map
+/data.json
