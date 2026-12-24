@@ -26,7 +26,7 @@ The published Obsidian lint plugin is the local and CI policy gate, but it does 
 Do not use a previous release's scorecard as evidence for a new candidate. Obsidian documents the local lint and hosted preview options in [The future of Obsidian plugins](https://obsidian.md/blog/future-of-plugins/).
 
 `npm ci` applies the committed compatibility patch that lets the official
-`brace-expansion@5.0.9` implementation serve both modern and legacy lint/test
+`brace-expansion@5.1.6` implementation serve both modern and legacy lint/test
 callers, and installation fails if the patch cannot be applied. Do not remove
 the override, patch, or `test:dependency-compat`
 independently; remove them together only after `npm ls brace-expansion --all`

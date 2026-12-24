@@ -1,0 +1,14 @@
+diff --git a/node_modules/brace-expansion/dist/commonjs/index.js b/node_modules/brace-expansion/dist/commonjs/index.js
+index 8d17860..e100860 100644
+--- a/node_modules/brace-expansion/dist/commonjs/index.js
++++ b/node_modules/brace-expansion/dist/commonjs/index.js
+@@ -772,4 +772,6 @@
+     }
+     return acc;
+ }
+-//# sourceMappingURL=index.js.map
+\ No newline at end of file
++// Preserve the callable CommonJS API for legacy minimatch and all modern exports.
++module.exports = Object.assign(expand, exports);
++//# sourceMappingURL=index.js.map
+\ No newline at end of file
