@@ -39,8 +39,15 @@ export class Logger {
 		'segment',
 		'segments',
 		'raw',
-		'body'
-	]);
+		'body',
+		'authorization',
+		'apiKey',
+		'openaiApiKey',
+		'preview',
+		'input',
+		'instructions',
+		'outputText'
+	].map(key => key.toLowerCase()));
 
 	private static instance: Logger | null = null;
 	private config: LoggerConfig = {
@@ -339,15 +346,7 @@ export class Logger {
 		}
 
 	private static sanitizeLogMessage(message: string): string {
-		// Defensive: avoid logging very long strings (often accidental transcript fragments).
-		if (!message) {
-			return message;
-		}
-		const normalized = message.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-		if (normalized.length <= Logger.MAX_LOG_STRING_LENGTH * 2) {
-			return normalized;
-		}
-		return `<redacted: ${normalized.length} chars>`;
+		return Logger.sanitizeStringValue(message, Logger.MAX_LOG_STRING_LENGTH * 2);
 	}
 
 	private static sanitizeLogData(data: unknown): unknown {
@@ -420,25 +419,8 @@ export class Logger {
 	}
 
 	private static isSensitiveKey(key: string): boolean {
-		// Redact values that are likely to contain user content/transcript fragments.
-		// Keep length/count/ratio/etc keys intact for debugging.
-		const normalized = key.trim();
-		if (!normalized) {
-			return false;
-		}
-		const lower = normalized.toLowerCase();
-		if (lower.endsWith('length') ||
-			lower.endsWith('count') ||
-			lower.endsWith('ratio') ||
-			lower.endsWith('size') ||
-			lower.endsWith('duration') ||
-			lower.endsWith('seconds') ||
-			lower.endsWith('ms') ||
-			lower.endsWith('index') ||
-			lower.endsWith('id')) {
-			return false;
-		}
-		return Logger.SENSITIVE_VALUE_KEYS.has(normalized) || Logger.SENSITIVE_VALUE_KEYS.has(lower);
+		// Exact matches keep metrics such as transcriptLength available for diagnostics.
+		return Logger.SENSITIVE_VALUE_KEYS.has(key.trim().toLowerCase().replace(/[-_]/g, ''));
 	}
 
 	private static redactValue(value: unknown): unknown {
@@ -454,21 +436,18 @@ export class Logger {
 		return '<redacted>';
 	}
 
-	private static sanitizeStringValue(value: string): string {
-		const normalized = value.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-		// Multi-line strings frequently indicate user content/transcripts; redact to be safe.
-		if (normalized.includes('\n')) {
-			return `<redacted: ${normalized.length} chars>`;
+	private static sanitizeStringValue(value: string, limit = Logger.MAX_LOG_STRING_LENGTH): string {
+		// Provider errors can echo credentials in plain text, outside structured fields.
+		if (value.length <= limit && !/[\r\n\u2028\u2029]|\bsk-\S+|\bBearer\s+\S+/i.test(value)) {
+			return value;
 		}
-		if (normalized.length <= Logger.MAX_LOG_STRING_LENGTH) {
-			return normalized;
-		}
-		return `<redacted: ${normalized.length} chars>`;
+		return `<redacted: ${value.length} chars>`;
 	}
 
 	private static sanitizeErrorStack(error: Error): string | null {
 		const stack = error.stack;
-		if (!stack) {
+		// A multi-line message can spill into the frame lines in Chromium.
+		if (!stack || /[\r\n\u2028\u2029]/.test(error.message)) {
 			return null;
 		}
 

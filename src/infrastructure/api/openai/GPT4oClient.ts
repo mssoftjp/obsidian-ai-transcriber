@@ -12,6 +12,7 @@ import { getTranscriptionModelProfile } from '../../../config/TranscriptionModel
 import { Logger } from '../../../utils/Logger';
 import { ApiClient, RequestCancelledError } from '../ApiClient';
 
+import { createChunkFile } from './ChunkUpload';
 import { extractTranscriptFromTagWrapper } from './TranscriptTagExtractor';
 
 import type {
@@ -65,10 +66,7 @@ export class GPT4oClient extends ApiClient {
 		options: TranscriptionOptions,
 		modelOptions?: ModelSpecificOptions
 	): Promise<TranscriptionResult> {
-		const fileExtension = chunk.fileExtension ?? 'wav';
-		const mimeType = chunk.mimeType ?? 'audio/wav';
-		const fileName = `chunk_${chunk.id}.${fileExtension}`;
-		const file = new File([chunk.data], fileName, { type: mimeType });
+		const file = createChunkFile(chunk);
 		return await this.executeTranscription(file, chunk, options, modelOptions);
 	}
 

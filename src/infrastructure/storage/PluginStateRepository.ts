@@ -2,9 +2,9 @@
 import { DEFAULT_API_SETTINGS } from '../../ApiSettings';
 import { UI_CONSTANTS } from '../../config/constants';
 import { migrateSavedTranscriptionModel } from '../../config/TranscriptionModelProfiles';
+import { historyItem, type TranscriptionTask } from '../../core/transcription/TranscriptionHistory';
 
 import type { APITranscriptionSettings, LanguageDictionaries, UserDictionary, DictionaryEntry, ContextualCorrection } from '../../ApiSettings';
-import type { TranscriptionTask } from '../../ui/ProgressTracker';
 import type { Plugin } from 'obsidian';
 
 type StoredSettings = Omit<APITranscriptionSettings, 'userDictionaries'>;
@@ -54,6 +54,10 @@ function deepClone<T>(value: T): T {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function normalizeHistory(items: TranscriptionTask[]): TranscriptionTask[] {
+	return deepClone(items.filter(isRecord).slice(0, UI_CONSTANTS.MAX_HISTORY_ITEMS).map(historyItem));
 }
 
 function cloneStoredSettings(settings: StoredSettings): StoredSettings {
@@ -152,26 +156,31 @@ export class PluginStateRepository {
 
 	async initialize(): Promise<PluginState> {
 		if (this.initialized) {
-			return this.state;
+			return deepClone(this.state);
 		}
 
 		const raw: unknown = await this.plugin.loadData();
-		let shouldPersist = false;
 		if (this.isSegmentedState(raw)) {
 			this.state = this.mergeWithDefaults(raw);
-			shouldPersist = !this.isCurrentPluginState(raw);
 		} else if (isRecord(raw)) {
 			this.state = this.createStateFromLegacy(raw);
-			shouldPersist = true;
 		} else {
 			this.state = getDefaultState();
-			shouldPersist = true;
 		}
-		if (shouldPersist) {
+
+		if (!this.isCurrentPluginState(raw)) {
 			await this.persistState();
+		} else {
+			const items = this.state.history.items;
+			const stored = raw.history.items;
+			if (stored.length !== items.length || stored.some((item, i) =>
+				!isRecord(item) || 'result' in item || item.preview !== items[i]?.preview)) {
+				// Repair old history without migrating unrelated settings or dictionaries.
+				await this.persistState({ ...raw, history: { ...raw.history, items } });
+			}
 		}
 		this.initialized = true;
-		return this.state;
+		return deepClone(this.state);
 	}
 
 	getSettings(): StoredSettings {
@@ -201,8 +210,7 @@ export class PluginStateRepository {
 
 	async saveHistory(history: TranscriptionTask[]): Promise<void> {
 		this.ensureInitialized();
-		const trimmed = [...history].slice(0, UI_CONSTANTS.MAX_HISTORY_ITEMS);
-		this.state.history.items = deepClone(trimmed);
+		this.state.history.items = normalizeHistory(history);
 		await this.persistState();
 	}
 
@@ -274,9 +282,9 @@ export class PluginStateRepository {
 		return normalized;
 	}
 
-	private async persistState(): Promise<void> {
+	private async persistState(state = this.state): Promise<void> {
 		this.state.meta.updatedAt = new Date().toISOString();
-		const snapshot = deepClone(this.state);
+		const snapshot = deepClone({ ...state, meta: this.state.meta });
 		const write = this.writeQueue.then(async () => {
 			await this.plugin.saveData(snapshot);
 		});
@@ -309,7 +317,7 @@ export class PluginStateRepository {
 		};
 		merged.history = {
 			version: HISTORY_VERSION,
-			items: Array.isArray(history['items']) ? deepClone(history['items']) as TranscriptionTask[] : []
+			items: Array.isArray(history['items']) ? normalizeHistory(history['items'] as TranscriptionTask[]) : []
 		};
 		return merged;
 	}

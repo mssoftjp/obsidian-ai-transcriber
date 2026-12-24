@@ -583,7 +583,7 @@ export class APITranscriptionModal extends Modal {
 
 		this.throwIfOperationAborted(signal);
 		if (taskId) {
-			this.progressTracker?.setOutputFilePath(taskId, filePath);
+			this.progressTracker?.setOutputFilePath(taskId, filePath, localTimestamp);
 		}
 
 		try {

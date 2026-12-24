@@ -1,5 +1,7 @@
 import { TFile } from 'obsidian';
 
+import { TranscriptionNoteWriter } from '../../../src/infrastructure/storage/TranscriptionNoteWriter';
+
 import type { App } from 'obsidian';
 
 interface WriterResult {
@@ -55,6 +57,28 @@ function createHarness(): {
 }
 
 describe('TranscriptionNoteWriter', () => {
+	it('reports the actual note path even if it changes while saving metadata', async () => {
+		const harness = createHarness();
+		harness.processFrontMatter.mockImplementation(async (file: TFile) => {
+			file.path = '保存済み/ボイス.md';
+		});
+		const saved = await new TranscriptionNoteWriter(harness.app).create({
+			requestedPath: 'ボイス.md', content: 'body', frontmatter: {}
+		});
+		expect(saved.path).toBe('保存済み/ボイス.md');
+	});
+
+	it('avoids collisions across composed and decomposed folder and note names', async () => {
+		const harness = createHarness();
+		const existing = new Set(['グループ/café.md', 'グループ/café-2.md']);
+		harness.getAbstractFileByPath.mockImplementation((path: string) => existing.has(path) ? new TFile() : null);
+		const saved = await new TranscriptionNoteWriter(harness.app).create({
+			requestedPath: 'グループ/café.md'.normalize('NFD'), content: 'new body', frontmatter: {}
+		});
+		expect(saved.path).toBe('グループ/café-3.md');
+		expect(harness.create).toHaveBeenCalledWith(saved.path, 'new body');
+	});
+
 	it('creates a note with its complete body in one call', async () => {
 		const Writer = loadWriter();
 		expect(Writer).not.toBeNull();

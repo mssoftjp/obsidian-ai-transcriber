@@ -1,9 +1,8 @@
 import { ItemView, TFile, Notice, Modal, ButtonComponent, Setting, getLanguage } from 'obsidian';
 
+import { FileTypeUtils } from '../config/constants';
 import { LoadingAnimation } from '../core/utils/LoadingAnimation';
 import { t } from '../i18n';
-
-import { collectAudioFiles } from './AudioFileCollection';
 
 import type { ProgressTracker, TranscriptionTask } from './ProgressTracker';
 import type { WorkspaceLeaf, App } from 'obsidian';
@@ -345,12 +344,23 @@ export class TranscriptionView extends ItemView {
 		return this.contentEl.ownerDocument.defaultView ?? activeWindow;
 	}
 
+	private findHistoryFile(path: unknown): TFile | undefined {
+		if (typeof path !== 'string' || !path) {
+			return undefined;
+		}
+		// Preserve exact matches before trying Obsidian's composed spelling for older paths.
+		const exact = this.app.vault.getAbstractFileByPath(path);
+		const normalized = path.normalize('NFC');
+		const file = exact ?? (normalized !== path ? this.app.vault.getAbstractFileByPath(normalized) : null);
+		return file instanceof TFile ? file : undefined;
+	}
+
 	private async showTranscriptionResult(task: TranscriptionTask) {
 		// If output file path is stored, open the existing file
 		if (task.outputFilePath) {
-			const file = this.app.vault.getAbstractFileByPath(task.outputFilePath);
-			if (file instanceof TFile) {
-				await this.app.workspace.openLinkText(file.path, '', true);
+			const file = this.findHistoryFile(task.outputFilePath);
+			if (file) {
+				await this.app.workspace.getLeaf(true).openFile(file);
 			} else {
 				// ファイルが見つからない場合、検索を提案
 				this.handleMissingFile(task);
@@ -434,40 +444,16 @@ export class TranscriptionView extends ItemView {
 		updatedTask.outputFilePath = selectedFile.path;
 		updatedTask.outputFileName = selectedFile.name;
 
-		const frontmatter = this.app.metadataCache.getFileCache(selectedFile)?.frontmatter;
-		const sourceFilePathValue: unknown = frontmatter?.['source_file'];
-		const sourceFilePath = typeof sourceFilePathValue === 'string' ? sourceFilePathValue : null;
-		const audioSourceValue: unknown = frontmatter?.['audio_source'];
-		const audioSourceName = typeof audioSourceValue === 'string' ? audioSourceValue : '';
-		const recoveredAudio: { file?: TFile } = {};
-
-		if (sourceFilePath) {
-			const audioFile = this.app.vault.getAbstractFileByPath(sourceFilePath);
-			if (audioFile instanceof TFile) {
-				recoveredAudio.file = audioFile;
-			}
-		}
-
-		if (!recoveredAudio.file) {
-			const searchFileName = task.inputFileName || audioSourceName;
-			const audioFiles = this.findCachedAudioFilesByName(searchFileName);
-			if (audioFiles.length === 1) {
-				const [singleAudioFile] = audioFiles;
-				if (singleAudioFile) {
-					recoveredAudio.file = singleAudioFile;
-				}
-			} else if (audioFiles.length > 1) {
-				new Notice(t('common.multipleAudioFilesFound'));
-			}
-		}
-
-		if (recoveredAudio.file) {
-			updatedTask.inputFilePath = recoveredAudio.file.path;
-			updatedTask.inputFileName = recoveredAudio.file.name;
+		// A deleted temporary copy can share its name with an unrelated recording.
+		const legacyPath: unknown = this.app.metadataCache.getFileCache(selectedFile)?.frontmatter?.['source_file'];
+		const source = this.findHistoryFile(task.inputFilePath) ?? this.findHistoryFile(legacyPath);
+		if (source && FileTypeUtils.isSupportedFile(source.extension)) {
+			updatedTask.inputFilePath = source.path;
+			updatedTask.inputFileName = source.name;
 		}
 
 		await this.updateTaskInHistory(updatedTask);
-		await this.app.workspace.openLinkText(selectedFile.path, '', true);
+		await this.app.workspace.getLeaf(true).openFile(selectedFile);
 	}
 
 	private findCachedTranscriptionFiles(searchQuery: string): TFile[] {
@@ -477,25 +463,6 @@ export class TranscriptionView extends ItemView {
 			return typeof transcriptionTimestampValue === 'string' && transcriptionTimestampValue.includes(searchQuery);
 		});
 	}
-
-	private findCachedAudioFilesByName(fileName: string): TFile[] {
-		if (!fileName) {
-			return [];
-		}
-
-		return collectAudioFiles(this.app.vault).filter((file) =>
-			file.name === fileName && this.isAudioFile(file.extension)
-		);
-	}
-
-	/**
-	 * Check if file extension is audio
-	 */
-	private isAudioFile(extension: string): boolean {
-		const audioExtensions = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'wma', 'opus', 'webm'];
-		return audioExtensions.includes(extension.toLowerCase());
-	}
-
 }
 
 /**

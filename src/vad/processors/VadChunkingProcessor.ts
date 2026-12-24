@@ -2,6 +2,7 @@
 import { AUDIO_CONSTANTS } from '../../config/constants';
 import { getModelConfig } from '../../config/ModelProcessingConfig';
 import { encodePcmForTranscription } from '../../core/audio/TranscriptionAudioEncoder';
+import { chunkStride } from '../../core/chunking/chunkStride';
 import { isAbortError, throwIfAborted, yieldToEventLoop } from '../../core/utils/CooperativeTask';
 import { analyzeSpeechLevels } from '../SpeechLevels';
 
@@ -25,7 +26,7 @@ interface ChunkInfo {
  * Integrates WebRTC VAD with chunk generation in a single pass
  */
 export class VADChunkingProcessor extends WebRTCVADProcessor {
-	private minChunkDuration: number;
+	private earliestSplitDuration: number;
 	private maxChunkDuration: number;
 	private preferredChunkDuration: number;
 	private overlapDuration: number;
@@ -52,17 +53,18 @@ export class VADChunkingProcessor extends WebRTCVADProcessor {
 		const vadChunkingConfig = modelConfig.vadChunking;
 
 		// Set chunk duration parameters
-		this.minChunkDuration = vadChunkingConfig.minChunkDuration;
 		this.maxChunkDuration = vadChunkingConfig.maxChunkDuration;
 		this.preferredChunkDuration = chunkingConfig.constraints.chunkDurationSeconds;
 		this.overlapDuration = chunkingConfig.constraints.recommendedOverlapSeconds;
+		// Silence can trigger a split only after the target, but the maximum forces a cut.
+		this.earliestSplitDuration = Math.min(this.maxChunkDuration,
+			Math.max(vadChunkingConfig.minChunkDuration, this.preferredChunkDuration));
+		chunkStride(this.earliestSplitDuration, this.overlapDuration);
 
 		// Set VAD chunking parameters
 		this.minSilenceForSplit = vadChunkingConfig.minSilenceForSplit;
 		this.forceSplitAfterExtra = vadChunkingConfig.forceSplitAfterExtra;
 		this.minChunkSize = vadChunkingConfig.minChunkSize;
-
-		// Log configuration for debugging
 	}
 
 	/**
@@ -230,26 +232,14 @@ export class VADChunkingProcessor extends WebRTCVADProcessor {
 			return true;
 		}
 
-		// Don't split if we haven't reached minimum duration
-		if (currentDuration < this.minChunkDuration) {
+		if (currentDuration < this.earliestSplitDuration || isCurrentFrameSpeech) {
 			return false;
 		}
 
-		// If we're past preferred duration and found significant silence, split
-		if (currentDuration >= this.preferredChunkDuration &&
-		    consecutiveSilenceTime >= this.minSilenceForSplit &&
-		    !isCurrentFrameSpeech) {
-			return true;
-		}
-
-		// If we're way past preferred duration and found any silence, split
-		if (currentDuration >= this.preferredChunkDuration + this.forceSplitAfterExtra &&
-		    consecutiveSilenceTime > this.minSilenceForSplit / 5 && // 20% of minSilenceForSplit
-		    !isCurrentFrameSpeech) {
-			return true;
-		}
-
-		return false;
+		// Accept shorter pauses once the extra wait has elapsed.
+		return consecutiveSilenceTime >= this.minSilenceForSplit ||
+			(currentDuration >= this.preferredChunkDuration + this.forceSplitAfterExtra &&
+				consecutiveSilenceTime > this.minSilenceForSplit / 5);
 	}
 
 	/**

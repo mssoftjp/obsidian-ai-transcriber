@@ -28,7 +28,7 @@ function host() {
 	jest.spyOn(app.vault, 'getAbstractFileByPath').mockImplementation(path => entries.get(path) ?? null);
 	jest.spyOn(app.vault, 'createFolder').mockImplementation(async path => add(path) as TFolder);
 	app.vault.create = jest.fn(async (path: string, data: string) => add(path, data) as TFile);
-	jest.spyOn(app.vault, 'createBinary').mockImplementation(async (path, data) => add(path, data) as TFile);
+	jest.spyOn(app.vault, 'createBinary').mockImplementation(async (path, data) => add(path.normalize('NFC'), data) as TFile);
 	app.vault.cachedRead = jest.fn(async (file: TFile) => contents.get(file.path) as string);
 	jest.spyOn(app.fileManager, 'trashFile').mockImplementation(async item => {
 		if (item.parent) item.parent.children = item.parent.children.filter(child => child !== item);
@@ -50,6 +50,17 @@ describe('external import with existing temporary folder collisions', () => {
 		} as unknown as typeof FileReader;
 	});
 	afterEach(() => { jest.restoreAllMocks(); globalThis.FileReader = originalReader; });
+
+	it.each(['テストブ.m4a', 'café.mp3'])('imports and cleans up %s when the vault normalizes the filename', async name => {
+		const h = host();
+		const manager = new TempFileManager(h.app);
+		const source = new File(['audio'], name.normalize('NFD'));
+		const { tFile } = await manager.copyExternalFile(source);
+		expect(tFile.name).toBe(name);
+		expect(h.contents.has(tFile.path)).toBe(true);
+		await manager.cleanup(tFile);
+		expect(h.entries.has(tFile.path)).toBe(false);
+	});
 
 	it.each(['session', 'startup', 'file'])('preserves legacy data and cleans the new owned root through %s cleanup', async mode => {
 		const h = host();

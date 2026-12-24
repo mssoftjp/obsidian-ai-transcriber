@@ -17,8 +17,8 @@ export class FolderInputSuggest extends AbstractInputSuggest<string> {
 	}
 
 	getSuggestions(query: string): string[] {
-		const normalized = query.toLowerCase();
-		return this.folders.filter(folder => folder.toLowerCase().includes(normalized));
+		const normalized = query.normalize('NFC').toLowerCase();
+		return this.folders.filter(folder => folder.normalize('NFC').toLowerCase().includes(normalized));
 	}
 
 	renderSuggestion(value: string, el: HTMLElement): void {

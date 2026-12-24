@@ -91,7 +91,7 @@ export class PathUtils {
 			}
 		}
 
-		const normalized = normalizePath(portablePath);
+		const normalized = normalizePath(portablePath).normalize('NFC');
 		if (!normalized || normalized === '.' || normalized.startsWith('/')) {
 			throw new Error('Vault path is invalid');
 		}

@@ -5,6 +5,7 @@
 
 import { AUDIO_CONSTANTS } from '../../config/constants';
 import { Logger } from '../../utils/Logger';
+import { throwIfAborted } from '../utils/CooperativeTask';
 
 import { calculatePcmWavBytes } from './PcmWavEncoder';
 import { encodePcmForTranscription } from './TranscriptionAudioEncoder';
@@ -59,6 +60,11 @@ export class AudioPipeline {
 		strategy: ChunkStrategy;
 		processedAudio: ProcessedAudio;
 	}> {
+		throwIfAborted(signal);
+		if (input.processedAudio && (startTime !== undefined || endTime !== undefined)) {
+			// Silence removal can change the timeline. Only the original recording can be sliced.
+			throw new RangeError('Cannot select a source range on preprocessed audio');
+		}
 		const startTimestamp = performance.now();
 		this.logger.debug('Starting audio pipeline processing', {
 			inputSize: input.data.byteLength,
@@ -74,6 +80,17 @@ export class AudioPipeline {
 			...(endTime !== undefined ? { endTime } : {}),
 			...(signal ? { signal } : {})
 		});
+
+		throwIfAborted(signal);
+		if (input.processedAudio) {
+			const { pcmData, channels, sampleRate, duration } = processedAudio;
+			if (channels !== AUDIO_CONSTANTS.CHANNELS || sampleRate !== this.config.targetSampleRate ||
+				!Number.isSafeInteger(sampleRate) || sampleRate <= 0 ||
+				!pcmData.length || !Number.isFinite(duration) || duration <= 0 ||
+				Math.abs(duration * sampleRate - pcmData.length) > 1) {
+				throw new RangeError('Invalid preprocessed mono PCM or duration');
+			}
+		}
 
 		// Step 2: Calculate chunking strategy
 		this.logger.debug('Step 2: Calculating chunking strategy');
@@ -99,6 +116,7 @@ export class AudioPipeline {
 			chunks = [await this.createSingleChunk(processedAudio, signal)];
 		}
 
+		throwIfAborted(signal);
 		const processingTime = performance.now() - startTimestamp;
 		this.logger.info('Audio pipeline processing completed', {
 			chunksCreated: chunks.length,
@@ -165,10 +183,8 @@ export class AudioPipeline {
 	 * they cannot mask a completed transcription or the original job failure.
 	 */
 	async dispose(): Promise<void> {
-		const results = await Promise.allSettled([
-			this.audioProcessor.cleanup(),
-			this.chunkingService.cleanup()
-		]);
+		const resources = [this.audioProcessor, this.chunkingService];
+		const results = await Promise.allSettled(resources.map(async resource => resource.cleanup()));
 		const labels = ['audio processor', 'chunking service'] as const;
 		results.forEach((result, index) => {
 			if (result.status === 'rejected') {
@@ -192,7 +208,7 @@ export class AudioPipeline {
 		averageChunkDuration: number;
 		processingGain: string;
 	} {
-		const processedSize = processedAudio.pcmData.length * 2 + 44; // WAV size
+		const processedSize = calculatePcmWavBytes(processedAudio.pcmData.length);
 		const compressionRatio = input.size / processedSize;
 		const totalDuration = chunks.reduce((sum, chunk) => sum + (chunk.endTime - chunk.startTime), 0);
 		const averageChunkDuration = totalDuration / chunks.length;

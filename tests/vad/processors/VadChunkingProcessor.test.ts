@@ -1,5 +1,6 @@
 import { App } from 'obsidian';
 
+import * as modelConfig from '../../../src/config/ModelProcessingConfig';
 import { PathUtils } from '../../../src/utils/PathUtils';
 import { VADChunkingProcessor } from '../../../src/vad/processors/VadChunkingProcessor';
 
@@ -47,11 +48,40 @@ class InstrumentedProcessor extends VADChunkingProcessor {
 
 describe('VADChunkingProcessor bounded renderer work', () => {
 	beforeEach(() => {
+		// Exercise known split boundaries independently of production preset tuning.
+		const model = modelConfig.getModelConfig('whisper-1');
+		jest.spyOn(modelConfig, 'getModelConfig').mockReturnValue({
+			...model,
+			chunkDurationSeconds: 25,
+			vadChunking: {
+				...model.vadChunking, chunkDurationVariance: 5, minChunkDuration: 20, maxChunkDuration: 30,
+				minSilenceForSplit: 0.5, forceSplitAfterExtra: 3, minChunkSize: 0.1
+			}
+		});
 		PathUtils.setPluginDir('plugins/ai-transcriber');
 		Object.defineProperty(globalThis, 'window', {
 			value: { setTimeout: globalThis.setTimeout.bind(globalThis) },
 			configurable: true
 		});
+	});
+
+	afterEach(() => { jest.restoreAllMocks(); });
+
+	it.each([[15, 20], [25, 25], [35, 30]])('rejects non-advancing overlap for a target of %i seconds', (target, overlap) => {
+		expect(() => createProcessor(undefined, overlap, target)).toThrow(RangeError);
+	});
+
+	it('allows overlap above the minimum when silence cannot trigger a split until the target', async () => {
+		const processor = createProcessor(undefined, 21, 25);
+		try {
+			const { chunks } = await processor.processAudioWithChunking(new Float32Array(SAMPLE_RATE * 28), SAMPLE_RATE);
+			expect(chunks).toHaveLength(2);
+			expect(chunks[1]?.startTime).toBeGreaterThanOrEqual(4);
+			expect((chunks[0]?.endTime ?? 0) - (chunks[1]?.startTime ?? 0)).toBeCloseTo(21);
+			expect(chunks[1]?.endTime).toBe(28);
+		} finally {
+			await processor.cleanup();
+		}
 	});
 
 	it('yields to the renderer without retaining per-frame Float32 copies', async () => {
@@ -163,7 +193,7 @@ describe('VADChunkingProcessor bounded renderer work', () => {
 	});
 });
 
-function createProcessor(decideFrame?: (frameIndex: number) => number): InstrumentedProcessor {
+function createProcessor(decideFrame?: (frameIndex: number) => number, overlap = 5, target = 15): InstrumentedProcessor {
 	const vadConfig: VADConfig = {
 		enabled: true,
 		processor: 'webrtc',
@@ -177,8 +207,8 @@ function createProcessor(decideFrame?: (frameIndex: number) => number): Instrume
 		constraints: {
 			maxSizeMB: 25,
 			maxDurationSeconds: Number.POSITIVE_INFINITY,
-			chunkDurationSeconds: 15,
-			recommendedOverlapSeconds: 5,
+			chunkDurationSeconds: target,
+			recommendedOverlapSeconds: overlap,
 			supportsParallelProcessing: true,
 			maxConcurrentChunks: 2
 		},

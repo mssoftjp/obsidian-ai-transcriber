@@ -25,6 +25,15 @@ describe('WebAudioChunkingService bounded chunk generation', () => {
 		});
 	});
 
+	it.each([
+		[5, 5], [4, 5], [5, -1], [5, NaN], [Infinity, 1], [1 + 0.5 / SAMPLE_RATE, 1]
+	])('rejects invalid sample strides for chunk %s and overlap %s', async (chunkDuration, overlapDuration) => {
+		const service = new WebAudioChunkingService(config);
+		await expect(service.createChunks(createAudio(8), {
+			...createStrategy(8), chunkDuration, overlapDuration
+		})).rejects.toThrow(RangeError);
+	});
+
 	it('retains the first sample and the final chunk when aligning cuts to pauses', async () => {
 		const service = new WebAudioChunkingService({ ...config, optimizeBoundaries: true });
 		const audio = createAudio(8);
@@ -49,6 +58,33 @@ describe('WebAudioChunkingService bounded chunk generation', () => {
 			needsChunking: true, totalDuration: 50, totalChunks: 2, overlapDuration: 12, chunkDuration: 40
 		});
 		expect(chunks.map(c => [c.startTime, c.endTime, c.overlapDuration])).toEqual([[0, 41.25, 14], [27.25, 50, 0]]);
+	});
+
+	it.each([0, 1, 15999])('covers the whole timeline when the tail has %i additional samples', async extra => {
+		const service = new WebAudioChunkingService({
+			...config,
+			constraints: { ...config.constraints, chunkDurationSeconds: 40, recommendedOverlapSeconds: 12 },
+			optimizeBoundaries: true
+		});
+		service.setPreferredChunkDuration(40);
+		const audio = createAudio(96 + extra / SAMPLE_RATE);
+		audio.pcmData.fill(0.2);
+		for (const pause of [29, 39, 55, 69, 85, 95]) {
+			audio.pcmData.fill(0, pause * SAMPLE_RATE, pause * SAMPLE_RATE + SAMPLE_RATE / 3);
+		}
+		const chunks = await service.createChunks(audio, service.calculateStrategy(audio));
+		expect(chunks.length).toBeGreaterThan(2);
+		expect(chunks[0]?.startTime).toBe(0);
+		expect(chunks.at(-1)?.endTime).toBe(audio.duration);
+		for (const [index, chunk] of chunks.entries()) {
+			const next = chunks[index + 1];
+			expect(chunk.endTime).toBeGreaterThan(chunk.startTime);
+			if (next) {
+				expect(next.startTime).toBeGreaterThan(chunk.startTime);
+				expect(next.startTime).toBeLessThan(chunk.endTime);
+				expect(chunk.overlapDuration).toBeCloseTo(chunk.endTime - next.startTime, 5);
+			}
+		}
 	});
 
 	it('keeps the target in continuous speech, including the last detected start', async () => {

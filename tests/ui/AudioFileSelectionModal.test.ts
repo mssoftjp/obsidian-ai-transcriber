@@ -3,6 +3,7 @@ import { App, TFile } from 'obsidian';
 import { SUPPORTED_FORMATS } from '../../src/config/constants';
 import { TempFileManager } from '../../src/infrastructure/storage/TempFileManager';
 import { AudioFileSelectionModal } from '../../src/ui/AudioFileSelectionModal';
+import { FolderInputSuggest } from '../../src/ui/FolderInputSuggest';
 
 import type { Vault } from 'obsidian';
 
@@ -121,6 +122,26 @@ function openModal(): { modal: ModalInternals; onSelect: jest.Mock } {
 }
 
 describe('AudioFileSelectionModal sorting and filtering', () => {
+	it('matches equivalent names in the folder and file without folding distinct spellings', () => {
+		const { modal } = openModal();
+		const file = Object.assign(createFile('プラン', 'm4a'), { path: 'Café/プラン.m4a' });
+		modal.files = [file, createFile('フラン', 'm4a')];
+		modal.searchQuery = 'café/プラン'.normalize('NFD');
+		modal.filterFiles();
+		expect(modal.filteredFiles).toEqual([file]);
+		modal.searchQuery = 'フラン';
+		modal.filterFiles();
+		expect(modal.filteredFiles).toEqual([modal.files[1]]);
+	});
+
+	it('preserves the actual folder path when matching a decomposed query', () => {
+		const app = new App();
+		Object.assign(app.vault, { getAllFolders: () => [{ path: 'グループ' }, { path: 'グループ２' }] });
+		const suggest = new FolderInputSuggest(app, {} as HTMLInputElement);
+		expect(suggest.getSuggestions('グループ'.normalize('NFD'))).toEqual(['グループ', 'グループ２']);
+		expect(suggest.getSuggestions('グループ2')).toEqual([]);
+	});
+
 	it.each([
 		['name', 'asc', ['a', 'b', 'c']],
 		['name', 'desc', ['c', 'b', 'a']],

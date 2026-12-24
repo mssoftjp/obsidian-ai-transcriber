@@ -75,6 +75,19 @@ afterEach(() => {
 });
 
 describe.each([false, true])('transcription background=%s', background => {
+	it.each([false, true])('keeps the note timestamp for recovery across a slow save (partial=%s)', async partial => {
+		const { tracker, controller, create, makeModal } = setup(background);
+		controller.mockResolvedValue({ text: 'body', modelUsed: DEFAULT_API_SETTINGS.model, partial });
+		create.mockImplementationOnce(async () => {
+			jest.setSystemTime(Date.now() + 2000);
+			return { path: 'output.md', file: new TFile(), metadataWritten: true };
+		});
+		await makeModal().startTranscription();
+		const timestamp = create.mock.calls[0]?.[0].frontmatter['transcription_timestamp'];
+		expect(timestamp).toEqual(expect.any(String));
+		expect(tracker.getHistory()[0]?.transcriptionTimestamp).toBe(timestamp);
+	});
+
 	it('uses measured duration for history without changing the direct upload range', async () => {
 		const { tracker, controller, makeModal } = setup(background);
 		const modal = makeModal();

@@ -6,6 +6,7 @@
 import { assertRetainedChunkBytesWithinBudget } from '../../core/audio/MediaWorkBudget';
 import { encodePcmForTranscription } from '../../core/audio/TranscriptionAudioEncoder';
 import { ChunkingService } from '../../core/chunking/ChunkingService';
+import { chunkStride } from '../../core/chunking/chunkStride';
 import { throwIfAborted } from '../../core/utils/CooperativeTask';
 
 import type { ProcessedAudio, AudioChunk } from '../../core/audio/AudioTypes';
@@ -76,7 +77,7 @@ export class WebAudioChunkingService extends ChunkingService {
 		const sampleRate = audio.sampleRate;
 		const samplesPerChunk = Math.floor(strategy.chunkDuration * sampleRate);
 		const overlapSamples = Math.floor(strategy.overlapDuration * sampleRate);
-		const stepSamples = samplesPerChunk - overlapSamples;
+		const stepSamples = chunkStride(samplesPerChunk, overlapSamples);
 
 		// Find natural boundaries if enabled
 		const chunkStarts = this.calculateChunkStarts(

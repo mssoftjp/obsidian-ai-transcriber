@@ -167,14 +167,8 @@ export class TempFileManager {
 			.replace(/^\.+$/, '_') || 'audio-file';
 		const tempPath = `${sessionPath}/${sanitizedFileName}`;
 		const buffer = await this.readFileAsArrayBuffer(file, onProgress);
-		await this.app.vault.createBinary(tempPath, buffer);
-
-		const abstractFile = this.app.vault.getAbstractFileByPath(tempPath);
-		if (!(abstractFile instanceof TFile)) {
-			this.logger.error('Failed to retrieve file after creation', { tempPath });
-			throw new Error(t('errors.createFileFailed', { error: 'File not found after creation' }));
-		}
-		return abstractFile;
+		// Obsidian may normalize Unicode in the path when creating the file.
+		return this.app.vault.createBinary(tempPath, buffer);
 	}
 
 	/**

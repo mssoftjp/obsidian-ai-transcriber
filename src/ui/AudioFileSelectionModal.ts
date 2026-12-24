@@ -13,6 +13,11 @@ interface SelectionSession {
 	importing: boolean;
 }
 
+function matchingFiles(files: TFile[], query: string): TFile[] {
+	const key = query.normalize('NFC').toLowerCase();
+	return files.filter(file => file.path.normalize('NFC').toLowerCase().includes(key));
+}
+
 export class AudioFileSelectionModal extends Modal {
 	private files: TFile[] = [];
 	private filteredFiles: TFile[] = [];
@@ -301,15 +306,7 @@ export class AudioFileSelectionModal extends Modal {
 	}
 
 	private filterFiles() {
-		if (!this.searchQuery) {
-			this.filteredFiles = [...this.files];
-		} else {
-			const query = this.searchQuery.toLowerCase();
-			this.filteredFiles = this.files.filter(file =>
-				file.basename.toLowerCase().includes(query) ||
-                file.path.toLowerCase().includes(query)
-			);
-		}
+		this.filteredFiles = this.searchQuery ? matchingFiles(this.files, this.searchQuery) : [...this.files];
 		if (this.selectedFile && !this.filteredFiles.includes(this.selectedFile)) {
 			delete this.selectedFile;
 			this.okButton?.setDisabled(true);
@@ -429,13 +426,8 @@ class AudioFileSuggest extends AbstractInputSuggest<TFile> {
 
 	getSuggestions(query: string): TFile[] {
 		const files = this.getCandidateFiles();
-		const normalized = query.trim().toLowerCase();
-		const candidates = normalized
-			? files.filter((file) =>
-				file.basename.toLowerCase().includes(normalized) ||
-				file.path.toLowerCase().includes(normalized)
-			)
-			: files;
+		const trimmed = query.trim();
+		const candidates = trimmed ? matchingFiles(files, trimmed) : files;
 		return candidates.slice(0, 50);
 	}
 

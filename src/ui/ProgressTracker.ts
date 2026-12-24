@@ -1,6 +1,7 @@
 import { getLanguage } from 'obsidian';
 
 import { UI_CONSTANTS } from '../config/constants';
+import { historyItem, historyPreview, type TranscriptionTask } from '../core/transcription/TranscriptionHistory';
 import { TranscriptionBusyError } from '../core/transcription/TranscriptionJob';
 import { t } from '../i18n';
 import { Logger } from '../utils/Logger';
@@ -8,26 +9,7 @@ import { Logger } from '../utils/Logger';
 import type { PluginStateRepository } from '../infrastructure/storage/PluginStateRepository';
 import type { TFile } from 'obsidian';
 
-export interface TranscriptionTask {
-	id: string;
-	inputFileName: string;
-	inputFilePath: string;
-	outputFileName?: string; // 文字起こし後のテキストファイル名
-	outputFilePath?: string; // 生成された文字起こしファイルのパス
-	startTime: number;
-	endTime?: number;
-	totalChunks: number;
-	completedChunks: number;
-	status: 'idle' | 'processing' | 'completed' | 'error' | 'partial' | 'cancelled';
-	result?: string;
-	characterCount?: number;
-	error?: string;
-	provider?: string;
-	estimatedCost?: number;
-	unifiedPercentage?: number; // 統一された進捗パーセンテージ
-	transcriptionTimestamp?: string; // 文字起こし実行日時（ファイル検索用）
-	preview?: string; // 文字起こし結果の冒頭部分（履歴表示用）
-}
+export type { TranscriptionTask } from '../core/transcription/TranscriptionHistory';
 
 export interface TranscriptionHistory {
 	tasks: TranscriptionTask[];
@@ -41,7 +23,7 @@ export class ProgressTracker {
 	private currentTask: TranscriptionTask | null = null;
 	private history: TranscriptionTask[] = [];
 	private listeners: ProgressListener[] = [];
-	private readonly maxHistoryItems = UI_CONSTANTS.MAX_HISTORY_ITEMS; // Fixed at 50
+	private readonly maxHistoryItems = UI_CONSTANTS.MAX_HISTORY_ITEMS;
 	private logger: Logger;
 	private stateRepo: PluginStateRepository;
 
@@ -154,16 +136,12 @@ export class ProgressTracker {
 		this.currentTask.status = 'completed';
 		this.currentTask.characterCount = result.length;
 		this.currentTask.unifiedPercentage = 100;
-		// 履歴には結果を保存しない（ファイルパスのみで十分）
 		this.currentTask.endTime = Date.now();
 		this.currentTask.completedChunks = this.currentTask.totalChunks;
-		// 文字起こし実行日時を記録（ファイル検索用）
-		this.currentTask.transcriptionTimestamp = new Date().toLocaleString(getLanguage());
+		this.currentTask.transcriptionTimestamp ??= new Date().toLocaleString(getLanguage());
 
-		// プレビュー用に最初の50文字を保存（改行を除去）
 		if (result) {
-			const cleanResult = result.replace(/\n/g, ' ').trim();
-			this.currentTask.preview = cleanResult.substring(0, 50) + (cleanResult.length > 50 ? '...' : '');
+			this.currentTask.preview = historyPreview(result);
 		}
 
 		this.addToHistory(this.currentTask);
@@ -189,14 +167,11 @@ export class ProgressTracker {
 
 		this.currentTask.status = 'partial';
 		this.currentTask.characterCount = result.length;
-		// 履歴には結果を保存しない
 		this.currentTask.endTime = Date.now();
 		this.currentTask.completedChunks = completedChunks ?? this.currentTask.completedChunks;
 
-		// プレビュー用に最初の50文字を保存（改行を除去）
 		if (result) {
-			const cleanResult = result.replace(/\n/g, ' ').trim();
-			this.currentTask.preview = cleanResult.substring(0, 50) + (cleanResult.length > 50 ? '...' : '');
+			this.currentTask.preview = historyPreview(result);
 		}
 
 		this.addToHistory(this.currentTask);
@@ -258,13 +233,17 @@ export class ProgressTracker {
 	/**
 	 * Set the output file path for the current task
 	 */
-	setOutputFilePath(taskId: string, filePath: string): void {
+	setOutputFilePath(taskId: string, filePath: string, noteTimestamp?: string): void {
 		if (this.currentTask?.id !== taskId || this.currentTask.status !== 'processing') {
 			this.logger.warn(`No active task with ID: ${taskId}`);
 			return;
 		}
 
 		this.currentTask.outputFilePath = filePath;
+		// Recovery searches the timestamp written to the note, which can predate completion.
+		if (noteTimestamp) {
+			this.currentTask.transcriptionTimestamp = noteTimestamp;
+		}
 		// outputFileNameも設定（クロスプラットフォーム対応）
 		this.currentTask.outputFileName = this.getFileNameFromPath(filePath);
 		this.notifyListeners();
@@ -298,7 +277,7 @@ export class ProgressTracker {
 	 * Get task history
 	 */
 	getHistory(): TranscriptionTask[] {
-		return [...this.history];
+		return this.history.map(task => ({ ...task }));
 	}
 
 	/**
@@ -406,14 +385,7 @@ export class ProgressTracker {
 	}
 
 	private addToHistory(task: TranscriptionTask): void {
-		// 履歴に保存する際、不要なデータを削除
-		const historyTask = { ...task };
-		delete historyTask.result; // 結果の全文は保存しない
-
-		// Add to beginning of history
-		this.history.unshift(historyTask);
-
-		// Trim history to max items
+		this.history.unshift(historyItem(task));
 		if (this.history.length > this.maxHistoryItems) {
 			this.history = this.history.slice(0, this.maxHistoryItems);
 		}
@@ -444,18 +416,13 @@ export class ProgressTracker {
 		return activeWindow;
 	}
 
-	// setMaxHistoryItems removed - using fixed constant from UI_CONSTANTS
 
 	/**
 	 * Update a specific history item
 	 */
 	async updateHistoryItem(index: number, updatedTask: TranscriptionTask): Promise<void> {
-		if (index >= 0 && index < this.history.length) {
-			// 結果は保存しない
-			const taskToSave = { ...updatedTask };
-			delete taskToSave.result;
-
-			this.history[index] = taskToSave;
+		if (this.history[index]?.id === updatedTask.id) {
+			this.history[index] = historyItem(updatedTask);
 			await this.stateRepo.saveHistory(this.history);
 		}
 	}

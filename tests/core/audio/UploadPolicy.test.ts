@@ -1,4 +1,6 @@
-import { fitsSingleLocalUpload, losslessDuration, worthwhileSavings } from '../../../src/core/audio/UploadPolicy';
+import { AUDIO_CONSTANTS } from '../../../src/config/constants';
+import { calculatePcmWavBytes } from '../../../src/core/audio/PcmWavEncoder';
+import { fitsSingleLocalUpload, losslessDuration, SINGLE_UPLOAD_SECONDS, UPLOAD_LIMIT_BYTES, worthwhileSavings } from '../../../src/core/audio/UploadPolicy';
 import { createTranscriptionJobPlan, estimateUploadMinutes } from '../../../src/core/transcription/TranscriptionJobPlan';
 import { optionalOpusUpload } from '../../../src/infrastructure/audio/OptionalUpload';
 import { WebAudioEngine } from '../../../src/infrastructure/audio/WebAudioEngine';
@@ -19,6 +21,11 @@ const input = { model, extension: 'mp3', vadMode: 'disabled' as const, fileSizeB
 
 describe('quality-first upload policy', () => {
 	afterEach(() => jest.restoreAllMocks());
+
+	it('fits the longest single local upload even when Opus falls back to PCM WAV', () => {
+		const samples = Math.ceil(SINGLE_UPLOAD_SECONDS * AUDIO_CONSTANTS.SAMPLE_RATE);
+		expect(calculatePcmWavBytes(samples)).toBeLessThanOrEqual(UPLOAD_LIMIT_BYTES);
+	});
 
 	it('requires both savings thresholds, rejects invalid output, and checks sample metadata', () => {
 		expect(worthwhileSavings(10_000_000, 5_000_000)).toBe(true);

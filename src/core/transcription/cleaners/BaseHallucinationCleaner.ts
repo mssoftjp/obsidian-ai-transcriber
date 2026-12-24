@@ -3,6 +3,7 @@
  * Removes common hallucinations and repetitive patterns from transcribed text
  */
 
+import { JAPANESE_COMMON_EXPRESSIONS, JAPANESE_PARTICLES } from '../../../config/ModelCleaningConfig';
 import { Logger } from '../../../utils/Logger';
 
 import { PatternCompiler, META_BRACKET } from './utils/PatternCompiler';
@@ -43,8 +44,8 @@ import type {
 	private repetitionThresholds: RepetitionThresholds = {
 		baseThreshold: 30,
 		lengthFactor: 10,
-		essentialParticles: ['は', 'が', 'を', 'に', 'の', 'で', 'と', 'から', 'まで', 'より', 'へ', 'も', 'や', 'か'],
-		commonExpressions: ['その', 'この', 'あの', 'って', 'ので', 'けど', 'だけど', 'でも', 'まあ', 'ちょっと'],
+		essentialParticles: [...JAPANESE_PARTICLES],
+		commonExpressions: [...JAPANESE_COMMON_EXPRESSIONS],
 		sentenceRepetition: 5,
 		similarityThreshold: 0.85
 	};
@@ -394,10 +395,8 @@ import type {
 		const lengthFactor = Math.floor(originalLength / dynamicThresholdDivisor); // Add 1 per divisor chars
 		const dynamicThreshold = baseThreshold + (lengthFactor * this.repetitionThresholds.lengthFactor);
 
-		// Essential Japanese particles that should NEVER be mass-deleted
 		const essentialParticles = this.repetitionThresholds.essentialParticles;
 
-		// Common conjunctions and expressions that are often repeated naturally
 		const commonExpressions = this.repetitionThresholds.commonExpressions;
 
 		// Get configuration for short char detection
@@ -581,7 +580,7 @@ import type {
 					removedSections.push({
 						type: 'medium_length_repetition',
 						content: `<redacted: ${match.length} chars>`,
-						reason: `Phrase "${repeatedUnit}" repeated`
+						reason: `Repeated phrase (${repeatedUnit.length} chars)`
 					});
 				}
 				return repeatedUnit; // Keep only one instance

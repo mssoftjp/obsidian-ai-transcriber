@@ -3,6 +3,7 @@ import { getModelConfig } from '../../config/ModelProcessingConfig';
 import { GPT4O_TRANSCRIBE_CONFIG } from '../../config/openai/GPT4oTranscribeConfig';
 import { getTranscriptionModelProfile } from '../../config/TranscriptionModelProfiles';
 import { fitsSingleLocalUpload, UPLOAD_LIMIT_BYTES } from '../audio/UploadPolicy';
+import { chunkStride } from '../chunking/chunkStride';
 
 import type { VADMode } from '../../ApiSettings';
 
@@ -34,7 +35,7 @@ export function estimateUploadMinutes(input: TranscriptionJobPlanInput, duration
 	}
 	const { chunkDurationSeconds, vadChunking } = getModelConfig(input.model);
 	const overlap = vadChunking.overlapDurationSeconds;
-	const stride = chunkDurationSeconds - overlap;
+	const stride = chunkStride(chunkDurationSeconds, overlap);
 	const boundaries = Math.max(0, Math.ceil((durationSeconds - chunkDurationSeconds) / stride));
 	return (durationSeconds + boundaries * overlap) / 60;
 }

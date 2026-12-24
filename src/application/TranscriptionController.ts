@@ -13,7 +13,7 @@ import { AudioDecodingError } from '../core/audio/AudioPreparationError';
 import { assertDecodedMediaWithinBudget, assertEncodedMediaWithinBudget, CLIENT_MEDIA_BUDGET, MediaWorkBudgetError } from '../core/audio/MediaWorkBudget';
 import { losslessDuration } from '../core/audio/UploadPolicy';
 import { DictionaryCorrector } from '../core/transcription/DictionaryCorrector';
-import { canFallBackToOriginalDirectUpload, createTranscriptionJobPlan } from '../core/transcription/TranscriptionJobPlan';
+import { canFallBackToOriginalDirectUpload, createTranscriptionJobPlan, type TranscriptionJobPlanInput } from '../core/transcription/TranscriptionJobPlan';
 import { isAbortError } from '../core/utils/CooperativeTask';
 import { SimpleProgressCalculator } from '../core/utils/SimpleProgressCalculator';
 import { t } from '../i18n';
@@ -138,7 +138,8 @@ export class TranscriptionController {
 					? await optionalOpusUpload(audioBuffer, extension, this.settings.model, abortSignal)
 					: undefined;
 				return await this.transcribeDirectFile(
-					audioFile, compressed ?? audioBuffer, abortSignal, compressed ? 'webm' : extension
+					audioFile, compressed ?? audioBuffer, abortSignal,
+					compressed ? { ...actualPlanInput, extension: 'webm' } : actualPlanInput
 				);
 			}
 			const canUseOriginalFallback = canFallBackToOriginalDirectUpload(actualPlanInput);
@@ -199,7 +200,7 @@ export class TranscriptionController {
 						});
 						new Notice(t('notices.vadUnavailable'), 5000);
 						await this.cleanup();
-						return await this.transcribeDirectFile(audioFile, audioBuffer, abortSignal, extension);
+						return await this.transcribeDirectFile(audioFile, audioBuffer, abortSignal, actualPlanInput);
 					}
 					throw error;
 				}
@@ -208,7 +209,7 @@ export class TranscriptionController {
 			if (!vadApplied && canUseOriginalFallback) {
 				this.logger.info('Using the original audio because preprocessing left it unchanged');
 				await this.cleanup();
-				return await this.transcribeDirectFile(audioFile, audioBuffer, abortSignal, extension);
+				return await this.transcribeDirectFile(audioFile, audioBuffer, abortSignal, actualPlanInput);
 			}
 
 			// Prepare workflow options
@@ -523,7 +524,7 @@ export class TranscriptionController {
 		audioFile: TFile,
 		audioBuffer: ArrayBuffer,
 		abortSignal: AbortSignal | undefined,
-		extension: string
+		source: TranscriptionJobPlanInput & { audioOnly: boolean }
 	): Promise<{ text: string; modelUsed: string }> {
 		if (abortSignal?.aborted) {
 			throw new DOMException('Transcription cancelled', 'AbortError');
@@ -537,12 +538,11 @@ export class TranscriptionController {
 				`[TranscriptionController] Model "${profile.id}" cannot use direct file transcription`
 			);
 		}
-		if (!canFallBackToOriginalDirectUpload({
+		const { extension } = source;
+		if (!source.audioOnly || !canFallBackToOriginalDirectUpload({
+			...source,
 			model: profile.id,
-			vadMode: 'disabled',
-			fileSizeBytes: audioBuffer.byteLength,
-			extension,
-			audioOnly: true
+			fileSizeBytes: audioBuffer.byteLength
 		})) {
 			throw new Error('The original file is not eligible for direct transcription upload.');
 		}

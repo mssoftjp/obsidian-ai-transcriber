@@ -4,7 +4,10 @@
  */
 
 import { Logger } from '../../utils/Logger';
+import { calculatePcmWavBytes } from '../audio/PcmWavEncoder';
 import { throwIfAborted, yieldToEventLoop } from '../utils/CooperativeTask';
+
+import { chunkStride } from './chunkStride';
 
 import type { ChunkStrategy, ChunkingConfig } from './ChunkingTypes';
 import type { ProcessedAudio, AudioChunk } from '../audio/AudioTypes';
@@ -101,7 +104,7 @@ export abstract class ChunkingService {
 
 		// Calculate overlap
 		const overlapDuration = this.config.constraints.recommendedOverlapSeconds;
-		const effectiveChunkDuration = chunkDuration - overlapDuration;
+		const effectiveChunkDuration = chunkStride(chunkDuration, overlapDuration);
 
 		// Calculate total chunks
 		let totalChunks = Math.ceil(totalDuration / effectiveChunkDuration);
@@ -165,8 +168,7 @@ export abstract class ChunkingService {
 	 * Estimate file size in MB from processed audio
 	 */
 	protected estimateSize(audio: ProcessedAudio): number {
-		// WAV format: 44 byte header + (samples * 2 bytes per sample)
-		const wavSize = 44 + (audio.pcmData.length * 2);
+		const wavSize = calculatePcmWavBytes(audio.pcmData.length);
 		const sizeMB = wavSize / (1024 * 1024);
 		this.logger.trace('Estimated audio size', {
 			samples: audio.pcmData.length,

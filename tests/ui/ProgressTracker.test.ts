@@ -1,5 +1,6 @@
 import { TFile } from 'obsidian';
 
+import { UI_CONSTANTS } from '../../src/config/constants';
 import { StatusBarManager } from '../../src/ui/StatusBarManager';
 import { TranscriptionView } from '../../src/ui/TranscriptionView';
 import { ProgressTracker } from '../../src/ui/ProgressTracker';
@@ -43,6 +44,7 @@ describe('ProgressTracker task ownership', () => {
 });
 
 describe('ProgressTracker display', () => {
+	const limit = UI_CONSTANTS.PREVIEW_LENGTH;
 	let tracker: ProgressTracker;
 	let id: string;
 
@@ -59,6 +61,31 @@ describe('ProgressTracker display', () => {
 	afterEach(() => {
 		jest.useRealTimers();
 		Reflect.deleteProperty(globalThis, 'activeWindow');
+	});
+
+	it.each(['completeTask', 'partialCompleteTask'] as const)('limits %s history to a single-line preview', method => {
+		const prefix = 'a'.repeat(limit - 3);
+		const result = prefix + '\r\n日😀private suffix';
+		tracker[method](id, result);
+		const [item] = tracker.getHistory();
+		expect(item).toMatchObject({ characterCount: result.length, preview: prefix + ' 日😀...' });
+		expect(item).not.toHaveProperty('result');
+	});
+
+	it('protects newer results when an old recovery selection has a stale index', async () => {
+		tracker.completeTask(id, 'first');
+		const [first] = tracker.getHistory();
+		if (!first) { throw new Error('Expected a completed task'); }
+		first.result = 'private transcript';
+		first.preview = 'b'.repeat(limit + 1);
+		expect(tracker.getHistory()[0]?.preview).toBe('first');
+		const next = tracker.startTask(createFile(), 1, 'OpenAI');
+		tracker.completeTask(next, 'second');
+		await tracker.updateHistoryItem(0, first);
+		expect(tracker.getHistory()[0]).toMatchObject({ id: next, preview: 'second' });
+		await tracker.updateHistoryItem(1, { ...first, outputFilePath: 'restored.md' });
+		expect(tracker.getHistory()[1]).toMatchObject({ outputFilePath: 'restored.md', preview: 'b'.repeat(limit) + '...' });
+		expect(tracker.getHistory()[1]).not.toHaveProperty('result');
 	});
 
 	it('displays measured progress during a long wait and ignores out-of-order events', () => {

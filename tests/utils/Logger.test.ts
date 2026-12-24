@@ -68,6 +68,50 @@ describe('Logger', () => {
     expect((console.warn as jest.Mock).mock.calls[1][0]).toContain('visible-debug');
   });
 
+  it('redacts nested credentials and transcript fields in both sinks while retaining metrics', () => {
+    const browserWindow: { __aiTranscriberLogs?: unknown[] } = {};
+    (global as Record<string, unknown>)['window'] = browserWindow;
+    const logger = Logger.getInstance({ logLevel: LogLevel.WARN });
+    logger.warn('diagnostics', {
+      headers: { Authorization: 'private token', 'api-key': 'private key' },
+      items: [{ openaiApiKey: 'private setting', PREVIOUS_TEXT: 'private input', preview: 'private preview',
+        output_text: 'private output', transcriptLength: 123 }]
+    });
+    for (const sink of [(console.warn as jest.Mock).mock.calls, browserWindow.__aiTranscriberLogs]) {
+      expect(JSON.stringify(sink)).toContain('"transcriptLength":123');
+      expect(JSON.stringify(sink)).not.toContain('private');
+    }
+  });
+
+  it.each([
+    'API Error 401: Incorrect API key provided: sk-' + 'synthetic_canary',
+    'Authorization: Bearer synthetic_canary',
+    'first line\u2028synthetic_canary',
+    'first paragraph\u2029synthetic_canary'
+  ])('redacts sensitive error text in both sinks (case %#)', message => {
+    const browserWindow: { __aiTranscriberLogs?: unknown[] } = {};
+    (global as Record<string, unknown>)['window'] = browserWindow;
+    const logger = Logger.getInstance();
+    logger.error(message, new Error(message));
+    logger.warn('Technical details', { details: message });
+    for (const sink of [(console.error as jest.Mock).mock.calls, (console.warn as jest.Mock).mock.calls, browserWindow.__aiTranscriberLogs]) {
+      expect(JSON.stringify(sink)).toContain('redacted');
+      expect(JSON.stringify(sink)).not.toContain('synthetic_canary');
+    }
+  });
+
+  it('keeps multiline messages out of console stacks and buffered errors', () => {
+    const browserWindow: { __aiTranscriberLogs?: unknown[] } = {};
+    (global as Record<string, unknown>)['window'] = browserWindow;
+    const error = new Error('failed\r\nprivate transcript');
+    error.stack = 'Error: failed\r\nprivate transcript\n    at process (example.js:1:1)';
+    Logger.getInstance().error(error.message, error);
+    for (const sink of [(console.error as jest.Mock).mock.calls, browserWindow.__aiTranscriberLogs]) {
+      expect(JSON.stringify(sink)).toContain('redacted');
+      expect(JSON.stringify(sink)).not.toContain('private');
+    }
+  });
+
   it('buffers warnings and errors with a bounded history for local inspection', () => {
     const browserWindow: {
       __aiTranscriberLogs?: Array<{ level: LogLevel; message: string; data?: unknown }>;

@@ -11,6 +11,8 @@ import {
 import { Logger } from '../../../utils/Logger';
 import { ApiClient, RequestCancelledError } from '../ApiClient';
 
+import { createChunkFile } from './ChunkUpload';
+
 import type {
 	WhisperTranscriptionParams,
 	WhisperRequestPayload
@@ -71,12 +73,7 @@ export class WhisperClient extends ApiClient {
 	): Promise<TranscriptionResult> {
 		const formData = new FormData();
 
-		// Create file from chunk data
-		const fileExtension = chunk.fileExtension ?? 'wav';
-		const mimeType = chunk.mimeType ?? 'audio/wav';
-		const fileName = `chunk_${chunk.id}.${fileExtension}`;
-		const file = new File([chunk.data], fileName, { type: mimeType });
-		formData.append('file', file);
+		formData.append('file', createChunkFile(chunk));
 
 		const whisper = modelOptions?.whisper;
 		const granularities = whisper?.timestampGranularities;

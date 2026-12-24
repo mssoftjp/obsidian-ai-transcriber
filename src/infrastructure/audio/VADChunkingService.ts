@@ -6,6 +6,7 @@
 import { Notice } from 'obsidian';
 
 import { ChunkingService } from '../../core/chunking/ChunkingService';
+import { chunkStride } from '../../core/chunking/chunkStride';
 import { t } from '../../i18n';
 import { VADChunkingProcessor } from '../../vad/processors/VadChunkingProcessor';
 
@@ -72,20 +73,15 @@ export class VADChunkingService extends ChunkingService {
 
 	/**
 	 * Calculate chunking strategy based on audio properties
-	 * Override to always require chunking for VAD processing
 	 */
 	override calculateStrategy(audio: ProcessedAudio): ChunkStrategy {
 		const totalDuration = audio.duration;
 		const estimatedSizeMB = this.estimateSize(audio);
 
-
-		// For VAD-based chunking, we always process through VAD
-		// Even if the audio is short, VAD can improve quality by removing silence
 		const needsChunking = totalDuration > this.config.constraints.chunkDurationSeconds ||
 							  estimatedSizeMB > this.config.constraints.maxSizeMB * 0.9;
 
 		if (!needsChunking && totalDuration <= this.config.constraints.chunkDurationSeconds) {
-			// Single chunk, but still processed through VAD
 			return {
 				needsChunking: false,
 				totalChunks: 1,
@@ -96,7 +92,7 @@ export class VADChunkingService extends ChunkingService {
 		}
 
 		// Estimate chunks based on preferred duration
-		const effectiveDuration = this.config.constraints.chunkDurationSeconds - this.config.constraints.recommendedOverlapSeconds;
+		const effectiveDuration = chunkStride(this.config.constraints.chunkDurationSeconds, this.config.constraints.recommendedOverlapSeconds);
 		const estimatedChunks = Math.ceil(totalDuration / effectiveDuration);
 
 

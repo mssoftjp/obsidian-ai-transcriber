@@ -1,5 +1,6 @@
 import { isAbortError, throwIfAborted, yieldToEventLoop } from '../utils/CooperativeTask';
 
+import { CHUNK_FORMATS, type ChunkFormat } from './AudioTypes';
 import { assertRetainedChunkBytesWithinBudget } from './MediaWorkBudget';
 import { encodePcmToWav } from './PcmWavEncoder';
 import { OPUS_BITRATE } from './UploadPolicy';
@@ -14,9 +15,9 @@ const MAX_ENCODER_QUEUE_SIZE = 128;
 
 export interface TranscriptionAudioEncoding {
 	data: ArrayBuffer;
-	fileExtension: 'wav' | 'webm';
-	mimeType: 'audio/wav' | 'audio/webm';
-	codec: 'pcm' | 'opus';
+	fileExtension: ChunkFormat['fileExtension'];
+	mimeType: ChunkFormat['mimeType'];
+	codec: ChunkFormat['codec'];
 }
 
 export async function encodePcmForTranscription(
@@ -39,9 +40,7 @@ export async function encodePcmForTranscription(
 	const wavData = await encodePcmToWav(pcmData, sampleRate, signal);
 	return {
 		data: wavData,
-		fileExtension: 'wav',
-		mimeType: 'audio/wav',
-		codec: 'pcm'
+		...CHUNK_FORMATS.pcm
 	};
 }
 
@@ -171,9 +170,7 @@ export async function encodePcmToWebmOpus(
 
 		return {
 			data: copyToArrayBuffer(webm),
-			fileExtension: 'webm',
-			mimeType: 'audio/webm',
-			codec: 'opus'
+			...CHUNK_FORMATS.opus
 		};
 	} finally {
 		if (encoder.state !== 'closed') {

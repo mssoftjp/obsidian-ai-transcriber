@@ -23,7 +23,7 @@ export interface AudioInput {
 
 /**
  * Processed audio ready for chunking
- * Standardized format: 16kHz, 16-bit, mono PCM
+ * Mono samples stay in floating point until encoding. The WAV fallback uses 16-bit PCM.
  */
 export interface ProcessedAudio {
 	/** PCM audio data */
@@ -47,6 +47,13 @@ export interface AudioProcessingOptions {
 	signal?: AbortSignal;
 }
 
+export const CHUNK_FORMATS = {
+	pcm: { fileExtension: 'wav', mimeType: 'audio/wav', codec: 'pcm' },
+	opus: { fileExtension: 'webm', mimeType: 'audio/webm', codec: 'opus' }
+} as const;
+
+export type ChunkFormat = (typeof CHUNK_FORMATS)[keyof typeof CHUNK_FORMATS];
+
 /**
  * Audio chunk for transcription
  * Represents a segment of audio with timing information
@@ -57,18 +64,18 @@ export interface AudioChunk {
 	/** Encoded audio data ready for transcription upload. */
 	data: ArrayBuffer;
 	/** File extension matching the encoded data. Legacy chunks default to WAV. */
-	fileExtension?: 'wav' | 'webm';
+	fileExtension?: ChunkFormat['fileExtension'];
 	/** MIME type matching the encoded data. Legacy chunks default to WAV. */
-	mimeType?: 'audio/wav' | 'audio/webm';
+	mimeType?: ChunkFormat['mimeType'];
 	/** Audio codec contained in the encoded data. */
-	codec?: 'pcm' | 'opus';
+	codec?: ChunkFormat['codec'];
 	/** Start time in seconds from original audio */
 	startTime: number;
 	/** End time in seconds from original audio */
 	endTime: number;
-	/** Whether this chunk has overlap with previous */
+	/** Splitter-specific overlap hint. Use adjacent start and end times to measure shared audio. */
 	hasOverlap: boolean;
-	/** Overlap duration in seconds */
+	/** Overlap duration reported by the splitter in seconds */
 	overlapDuration: number;
 }
 

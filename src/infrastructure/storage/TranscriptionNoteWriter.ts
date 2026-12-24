@@ -53,7 +53,7 @@ export class TranscriptionNoteWriter {
 			}
 		}
 
-		return { file, path, metadataWritten };
+		return { file, path: file.path, metadataWritten };
 	}
 
 	private allocateAvailablePath(requestedPath: string): string {

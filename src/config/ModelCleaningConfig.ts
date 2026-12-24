@@ -259,6 +259,9 @@ export interface SafetyThresholds {
 	significantChangeThreshold?: number;
 }
 
+export const JAPANESE_PARTICLES = ['は', 'が', 'を', 'に', 'の', 'で', 'と', 'から', 'まで', 'より', 'へ', 'も', 'や', 'か'] as const;
+export const JAPANESE_COMMON_EXPRESSIONS = ['その', 'この', 'あの', 'って', 'ので', 'けど', 'だけど', 'でも', 'まあ', 'ちょっと'] as const;
+
 /**
  * Common pattern definitions shared across models
  */
@@ -277,8 +280,7 @@ const COMMON_HALLUCINATION_PATTERNS: HallucinationPatterns = {
 		'/(そう[。、]?\\s*){20,}/g',
 		'/(まあ[。、]?\\s*){20,}/g',
 		'/(やばい[。、]?\\s*){20,}/g',
-		// Meaningless repetitions excluding essential particles
-		// Exclude common particles: は, が, を, に, の, で, と, から, まで, より, へ
+		// BaseHallucinationCleaner handles this pattern token by token to preserve separate utterances.
 		'/([あ-んア-ン]{1,4}(?![はがをにのでとからまでよりへ])[。、]?\\s*){30,}/g',
 		// Common hallucination endings (only at end of text)
 		'/ご視聴ありがとうございました。?$/g',
@@ -327,8 +329,8 @@ const COMMON_HALLUCINATION_PATTERNS: HallucinationPatterns = {
 const COMMON_REPETITION_THRESHOLDS: RepetitionThresholds = {
 	baseThreshold: 30,
 	lengthFactor: 10,
-	essentialParticles: ['は', 'が', 'を', 'に', 'の', 'で', 'と', 'から', 'まで', 'より', 'へ', 'も', 'や', 'か'],
-	commonExpressions: ['その', 'この', 'あの', 'って', 'ので', 'けど', 'だけど', 'でも', 'まあ', 'ちょっと'],
+	essentialParticles: [...JAPANESE_PARTICLES],
+	commonExpressions: [...JAPANESE_COMMON_EXPRESSIONS],
 	sentenceRepetition: 5,
 	similarityThreshold: 0.85,
 	mediumLengthRanges: [
@@ -435,8 +437,8 @@ const COMMON_CONTAMINATION_PATTERNS: ContaminationPatterns = {
 	languageConfigs: {
 		'ja': {
 			sentenceEndings: '[。、]',
-			essentialParticles: ['は', 'が', 'を', 'に', 'の', 'で', 'と', 'から', 'まで', 'より', 'へ', 'も', 'や', 'か'],
-			commonExpressions: ['その', 'この', 'あの', 'って', 'ので', 'けど', 'だけど', 'でも', 'まあ', 'ちょっと']
+			essentialParticles: [...JAPANESE_PARTICLES],
+			commonExpressions: [...JAPANESE_COMMON_EXPRESSIONS]
 		},
 		'en': {
 			sentenceEndings: '[.,!?]'

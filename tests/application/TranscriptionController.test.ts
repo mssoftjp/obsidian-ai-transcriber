@@ -9,6 +9,8 @@ import * as savings from '../../src/infrastructure/audio/OptionalUpload';
 import * as media from '../../src/infrastructure/audio/VideoAudio';
 import type { ProgressTracker } from '../../src/ui/ProgressTracker';
 
+import { expectDirectUpload } from './expectDirectUpload';
+
 function syntheticMp3(): ArrayBuffer {
 	const frame = new Uint8Array(417);
 	frame.set([0xff, 0xfb, 0x90, 0]);
@@ -63,14 +65,15 @@ describe('TranscriptionController direct upload plan', () => {
 
 	it('bypasses client audio decoding for an eligible no-processing file', async () => {
 		const audioBody = syntheticMp3();
+		const bytes = new Uint8Array(audioBody.slice(0));
 		const app = new App();
 		const readBinary = jest.fn().mockResolvedValue(audioBody);
 		Object.assign(app.vault, { readBinary });
 		const file = new TFile();
 		Object.assign(file, {
-			path: 'audio/meeting.mp3',
-			name: 'meeting.mp3',
-			basename: 'meeting',
+			path: 'audio/meeting-canary-41.mp3',
+			name: 'meeting-canary-41.mp3',
+			basename: 'meeting-canary-41',
 			extension: 'mp3',
 			stat: { ctime: 1, mtime: 1, size: audioBody.byteLength }
 		});
@@ -95,21 +98,20 @@ describe('TranscriptionController direct upload plan', () => {
 			modelUsed: 'gpt-transcribe'
 		});
 		expect(readBinary).toHaveBeenCalledTimes(1);
-		expect(directTranscription).toHaveBeenCalledWith(
-			audioBody,
-			'upload.mp3',
-			'audio/mpeg',
-			expect.objectContaining({ language: 'auto' })
-		);
+		const options = expectDirectUpload(directTranscription, {
+			bytes, sourceBasename: file.basename, extension: 'mp3', mimeType: 'audio/mpeg'
+		});
+		expect(options.language).toBe('auto');
 	});
 
 	it.each([false, true])('uses the chosen body and audio MIME once (savings %s)', async enabled => {
 		const app = new App();
 		const body = new ArrayBuffer(64);
 		new Uint8Array(body).set([82, 73, 70, 70, 56, 0, 0, 0, 87, 65, 86, 69]);
-		const converted = new ArrayBuffer(32);
+		const converted = new Uint8Array(32).fill(0x42).buffer;
+		const bytes = new Uint8Array((enabled ? converted : body).slice(0));
 		Object.assign(app.vault, { readBinary: jest.fn().mockResolvedValue(body) });
-		const file = Object.assign(new TFile(), { name: 'take.wav', extension: 'wav', stat: { size: body.byteLength } });
+		const file = Object.assign(new TFile(), { name: 'take-canary-37.wav', basename: 'take-canary-37', extension: 'wav', stat: { size: body.byteLength } });
 		const settings = structuredClone(DEFAULT_API_SETTINGS);
 		settings.openaiApiKey = 'sk-' + 'a'.repeat(40);
 		settings.saveUploadData = enabled;
@@ -118,27 +120,26 @@ describe('TranscriptionController direct upload plan', () => {
 			.mockRejectedValue(new Error('Remote failure'));
 		await expect(new TranscriptionController(app, settings).transcribe(file)).rejects.toThrow('Remote failure');
 		expect(convert).toHaveBeenCalledTimes(enabled ? 1 : 0);
-		expect(upload).toHaveBeenCalledTimes(1);
-		expect(upload.mock.calls[0]?.[0]).toBe(enabled ? converted : body);
-		expect(upload.mock.calls[0]?.slice(1, 3)).toEqual(enabled
-			? ['upload.webm', 'audio/webm'] : ['upload.wav', 'audio/wav']);
+		expectDirectUpload(upload, {
+			bytes, sourceBasename: file.basename,
+			extension: enabled ? 'webm' : 'wav', mimeType: enabled ? 'audio/webm' : 'audio/wav'
+		});
 	});
 
 	it('plans against the extracted audio and never uploads the larger movie', async () => {
 		const app = new App();
 		const movie = new ArrayBuffer(25_000_001);
-		const audio = new ArrayBuffer(64);
+		const audio = new Uint8Array(64).fill(0x73).buffer;
+		const bytes = new Uint8Array(audio.slice(0));
 		Object.assign(app.vault, { readBinary: jest.fn().mockResolvedValue(movie) });
-		const file = Object.assign(new TFile(), { name: 'take.mov', extension: 'mov', stat: { size: movie.byteLength } });
+		const file = Object.assign(new TFile(), { name: 'take-canary-42.mov', basename: 'take-canary-42', extension: 'mov', stat: { size: movie.byteLength } });
 		const settings = structuredClone(DEFAULT_API_SETTINGS);
 		settings.openaiApiKey = 'sk-' + 'a'.repeat(40);
 		jest.spyOn(media, 'prepareUploadSource').mockReturnValue({ audioOnly: true, data: audio, extension: 'm4a' });
 		const upload = jest.spyOn(GPT4oTranscriptionService.prototype, 'transcribeFile')
 			.mockResolvedValue({ id: 0, text: 'Hello.', success: true, startTime: 0, endTime: 10 });
 		await new TranscriptionController(app, settings).transcribe(file);
-		expect(upload).toHaveBeenCalledTimes(1);
-		expect(upload.mock.calls[0]?.[0]).toBe(audio);
-		expect(upload.mock.calls[0]?.slice(1, 3)).toEqual(['upload.m4a', 'audio/mp4']);
+		expectDirectUpload(upload, { bytes, sourceBasename: file.basename, extension: 'm4a', mimeType: 'audio/mp4' });
 	});
 
 	it('switches to transcription before a direct upload and counts it only on response', async () => {

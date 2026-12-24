@@ -42,7 +42,7 @@ export interface ModelProcessingPresetConfig {
 	maxConcurrentChunks: number;
 	/** Rate limiting delay between batches in milliseconds */
 	rateLimitDelayMs: number;
-	/** Context window size for sequential processing (characters) */
+	/** Context capacity reported by getOptimalSettings. File uploads do not pass previous transcripts. */
 	contextWindowSize: number;
 	/** Model-specific VAD chunking parameters (required) */
 	vadChunking: {
@@ -214,11 +214,9 @@ export const DEFAULT_TRANSCRIPTION_CONFIG: TranscriptionConfig = {
 			chunkDurationSeconds: 300, // Target: 5 minutes (VAD adjusts within 4-6 min)
 			maxFileSizeMB: 25, // OpenAI file-transcription upload limit
 			maxDurationSeconds: 25 * 60, // Conservative client-side chunking ceiling
-			maxConcurrentChunks: 1, // Sequential processing only
-			rateLimitDelayMs: 0, // No rate limiting for sequential processing
-			// contextWindowSize should cover the entire overlap duration
-			// 30 seconds overlap × 15 chars/second = 450 chars minimum
-			contextWindowSize: 500, // Characters from previous chunk (covers 30s overlap + margin)
+			maxConcurrentChunks: 1,
+			rateLimitDelayMs: 0,
+			contextWindowSize: 500,
 			vadChunking: {
 				overlapDurationSeconds: 30, // 30 seconds overlap between chunks
 				chunkDurationVariance: 60, // ±60 seconds (240-360s range)
@@ -249,18 +247,15 @@ export const DEFAULT_TRANSCRIPTION_CONFIG: TranscriptionConfig = {
 					similarityThreshold: 0.78 // Allow small differences in transcription across chunks
 				}
 			}
-			// Recorded accurate profiles use contextWindowSize for continuity; merging still handles deduplication.
 		},
 
 		'recorded-economy': {
 			chunkDurationSeconds: 240, // Target: 4 minutes (VAD adjusts within 3-5 min)
 			maxFileSizeMB: 25, // OpenAI file-transcription upload limit
 			maxDurationSeconds: 25 * 60, // Conservative client-side chunking ceiling
-			maxConcurrentChunks: 1, // Sequential processing only
-			rateLimitDelayMs: 0, // No rate limiting for sequential processing
-			// contextWindowSize should cover the entire overlap duration
-			// 30 seconds overlap × 15 chars/second = 450 chars minimum
-			contextWindowSize: 500, // Characters from previous chunk (covers 30s overlap + margin)
+			maxConcurrentChunks: 1,
+			rateLimitDelayMs: 0,
+			contextWindowSize: 500,
 			vadChunking: {
 				overlapDurationSeconds: 30, // 30 seconds overlap between chunks
 				chunkDurationVariance: 60, // ±60 seconds (180-300s range)
@@ -291,7 +286,6 @@ export const DEFAULT_TRANSCRIPTION_CONFIG: TranscriptionConfig = {
 					similarityThreshold: 0.78 // Allow small differences in transcription across chunks
 				}
 			}
-			// Recorded economy profiles use contextWindowSize for continuity; merging still handles deduplication.
 		}
 	},
 
@@ -348,8 +342,6 @@ export function getModelConfig(modelName: string): ModelConfig & {
 	const minChunkDuration = baseConfig.chunkDurationSeconds - baseConfig.vadChunking.chunkDurationVariance;
 	const maxChunkDuration = baseConfig.chunkDurationSeconds + baseConfig.vadChunking.chunkDurationVariance;
 
-	// Calculate appropriate context window size based on overlap duration
-	// This ensures the context covers the entire overlap period
 	const calculatedContextWindowSize = baseConfig.contextWindowSize > 0
 		? Math.max(
 				baseConfig.contextWindowSize,

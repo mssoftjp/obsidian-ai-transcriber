@@ -1,4 +1,5 @@
 import { DEFAULT_API_SETTINGS } from '../../../src/ApiSettings';
+import { UI_CONSTANTS } from '../../../src/config/constants';
 import { PluginStateRepository } from '../../../src/infrastructure/storage/PluginStateRepository';
 
 import type { TranscriptionTask } from '../../../src/ui/ProgressTracker';
@@ -35,6 +36,89 @@ function createTask(): TranscriptionTask {
 }
 
 describe('PluginStateRepository', () => {
+	const { MAX_HISTORY_ITEMS: maxItems, PREVIEW_LENGTH: previewLength } = UI_CONSTANTS;
+
+	it('respects the published history retention limits', () => {
+		expect(maxItems).toBeLessThanOrEqual(50);
+		expect(previewLength).toBeLessThanOrEqual(50);
+	});
+
+	it('bounds history at the storage boundary without changing live tasks', async () => {
+		const plugin = createPlugin(null);
+		const repository = new PluginStateRepository(plugin);
+		await repository.initialize();
+		const tasks = Array.from({ length: maxItems + 2 }, (_, i) => ({
+			...createTask(), id: String(i), result: 'private transcript', preview: 'a'.repeat(previewLength) + 'private suffix'
+		}));
+		await repository.saveHistory(tasks);
+
+		const saved = plugin.saveData.mock.calls.at(-1)?.[0];
+		expect(saved.history.items).toHaveLength(maxItems);
+		expect(saved.history.items[0]).toMatchObject({ id: '0', preview: 'a'.repeat(previewLength) + '...' });
+		expect(saved.history.items.at(-1).id).toBe(String(maxItems - 1));
+		expect(JSON.stringify(saved)).not.toContain('private');
+		expect(tasks[0]?.result).toBe('private transcript');
+	});
+
+	it.each([
+		{
+			name: 'multiline preview',
+			items: [{ ...createTask(), preview: 'a\u2028b\u2029c' }],
+			expected: [{ ...createTask(), preview: 'a b c' }]
+		},
+		{
+			name: 'oversized preview',
+			items: [{ ...createTask(), preview: 'a'.repeat(previewLength + 1) }],
+			expected: [{ ...createTask(), preview: 'a'.repeat(previewLength) + '...' }]
+		},
+		{
+			name: 'excess history',
+			items: Array.from({ length: maxItems + 1 }, createTask),
+			expected: Array.from({ length: maxItems }, createTask)
+		}
+	])('repairs $name once on load without rewriting unrelated settings', async ({ items, expected }) => {
+		const state = await new PluginStateRepository(createPlugin(null)).initialize();
+		state.history.items = items;
+		Object.assign(state.settings.data, { extraSetting: 'preserve' });
+		const plugin = createPlugin(state);
+		await new PluginStateRepository(plugin).initialize();
+		expect(plugin.saveData).toHaveBeenCalledTimes(1);
+		const saved = plugin.saveData.mock.calls[0]?.[0];
+		expect(saved.history.items).toEqual(expected);
+		expect(saved.settings.data.extraSetting).toBe('preserve');
+		const reload = createPlugin(saved);
+		await new PluginStateRepository(reload).initialize();
+		expect(reload.saveData).not.toHaveBeenCalled();
+	});
+
+	it('keeps old results and mutations of a returned snapshot out of later settings writes', async () => {
+		const state = await new PluginStateRepository(createPlugin(null)).initialize();
+		state.history.items = [{ ...createTask(), result: 'private transcript', preview: 'short' }];
+		const plugin = createPlugin(state);
+		const repository = new PluginStateRepository(plugin);
+		const snapshot = await repository.initialize();
+		expect(repository.getHistory()).toEqual([{ ...createTask(), preview: 'short' }]);
+		expect(plugin.saveData).toHaveBeenCalledTimes(1);
+		expect(plugin.saveData.mock.calls[0]?.[0].history.items).toEqual(repository.getHistory());
+		snapshot.history.items.push({ ...createTask(), result: 'private mutation' });
+		await repository.saveSettings(DEFAULT_API_SETTINGS);
+		expect(JSON.stringify(plugin.saveData.mock.calls)).not.toContain('private');
+	});
+
+	it('reports a failed write but still persists the next queued history', async () => {
+		const plugin = createPlugin(null);
+		const repository = new PluginStateRepository(plugin);
+		await repository.initialize();
+		plugin.saveData.mockRejectedValueOnce(new Error('disk full'));
+		const first = repository.saveHistory([createTask()]);
+		const next = repository.saveHistory([{ ...createTask(), id: 'retry' }]);
+		await expect(first).rejects.toThrow('disk full');
+		await next;
+		expect(plugin.saveData).toHaveBeenLastCalledWith(expect.objectContaining({
+			history: expect.objectContaining({ items: [{ ...createTask(), id: 'retry' }] })
+		}));
+	});
+
 	it.each([
 		'gpt-transcribe',
 		'whisper-1-ts'
