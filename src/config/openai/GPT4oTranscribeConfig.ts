@@ -73,7 +73,7 @@ export const GPT4O_TRANSCRIBE_CONFIG: GPT4oTranscribeConfig = {
 
 	limitations: {
 		maxFileSizeMB: 25, // Same as Whisper
-		supportedFormats: ['mp3', 'mp4', 'mpeg', 'mpga', 'm4a', 'wav', 'webm'],
+		supportedFormats: ['flac', 'mp3', 'mp4', 'mpeg', 'mpga', 'm4a', 'ogg', 'wav', 'webm'],
 		maxDurationMinutes: 30,
 		supportedResponseFormats: ['json', 'text'], // No verbose_json, srt, vtt
 		supportsTimestamps: false, // No timestamp_granularities support
@@ -110,7 +110,7 @@ export const GPT4O_TRANSCRIBE_CONFIG: GPT4oTranscribeConfig = {
 interface GPT4oTranscribeRequestPayloadBase {
 	model: string;
 	response_format?: string;
-	temperature: number;
+	temperature?: number;
 	prompt?: string;
 	stream?: boolean;
 	include?: string[];
@@ -146,17 +146,16 @@ export function buildGPT4oTranscribeRequest(
 			`[GPT4oTranscribeConfig] Model "${params.model}" does not use the OpenAI file transcription workflow`
 		);
 	}
-	const result: GPT4oTranscribeRequestPayload = {
-		model: profile.apiModel,
-		temperature: config.defaults.temperature
-	};
-
-	// Required parameter
-	// Optional parameters
-	if (params.response_format && params.response_format !== config.defaults.response_format) {
-		result.response_format = params.response_format;
+	const recorded = profile.id === 'gpt-transcribe';
+	const result: GPT4oTranscribeRequestPayload = { model: profile.apiModel };
+	if (recorded) {
+		result.response_format = 'json';
+	} else {
+		result.temperature = config.defaults.temperature;
+		if (params.response_format && params.response_format !== config.defaults.response_format) {
+			result.response_format = params.response_format;
+		}
 	}
-	// Always use the fixed temperature from config
 	if (params.language && params.language !== 'auto') {
 		if (profile.request.languageField === 'languages') {
 			result.languages = [params.language];
@@ -188,7 +187,7 @@ export function buildGPT4oTranscribeRequest(
 	}
 
 	// Streaming support
-	if (params.stream !== undefined && params.stream !== config.defaults.stream) {
+	if (!recorded && params.stream !== undefined && params.stream !== config.defaults.stream) {
 		result.stream = params.stream;
 
 		// Include logprobs if requested (streaming only)

@@ -253,19 +253,20 @@ export class PromptContaminationCleaner implements TextCleaner {
 	}
 
 	/**
-	 * Remove duplicate paragraphs that may result from context repetition
+	 * Remove adjacent copies of a long paragraph. Short replies and paragraphs
+	 * repeated later in the conversation are legitimate speech.
 	 */
 	private removeDuplicateParagraphs(text: string): string {
-		const paragraphs = text.split(/\n\n+/);
-		const uniqueParagraphs = [];
-		const seen = new Set();
+		const minDuplicateLength = 20;
+		const uniqueParagraphs: string[] = [];
 
-		for (const para of paragraphs) {
-			const normalized = para.trim();
-			if (normalized && !seen.has(normalized)) {
-				seen.add(normalized);
-				uniqueParagraphs.push(normalized);
+		for (const para of text.split(/\n\n+/)) {
+			const paragraph = para.trim();
+			const previous = uniqueParagraphs[uniqueParagraphs.length - 1];
+			if (!paragraph || (paragraph.length >= minDuplicateLength && paragraph === previous)) {
+				continue;
 			}
+			uniqueParagraphs.push(paragraph);
 		}
 
 		return uniqueParagraphs.join('\n\n');

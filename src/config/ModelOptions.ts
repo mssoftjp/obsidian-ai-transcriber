@@ -1,4 +1,4 @@
-import { TRANSCRIPTION_MODEL_PROFILES } from './TranscriptionModelProfiles';
+import { SELECTABLE_TRANSCRIPTION_MODEL_PROFILES } from './TranscriptionModelProfiles';
 
 import type { TranscriptionModel } from './TranscriptionModelProfiles';
 
@@ -13,7 +13,7 @@ export interface ModelOption {
   model: TranscriptionModel;
 }
 
-export const MODEL_OPTIONS = TRANSCRIPTION_MODEL_PROFILES.map(profile => ({
+export const MODEL_OPTIONS = SELECTABLE_TRANSCRIPTION_MODEL_PROFILES.map(profile => ({
 	value: profile.id,
 	model: profile.id
 })) satisfies ModelOption[];

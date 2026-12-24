@@ -32,7 +32,8 @@ export class Modal {
     this.titleEl = this.contentEl.createEl('h2', { text: title, cls: 'modal-title' });
     return this;
   }
-  close() { this.onClose?.(); }
+  open() { this.onOpen?.(); }
+  close() { this.onClose?.(); this.modalEl.remove(); }
 }
 export class AbstractInputSuggest {
   constructor(app, inputEl) { this.app = app; this.inputEl = inputEl; }
@@ -83,7 +84,12 @@ export class Setting {
   addButton(callback) { callback(new ButtonComponent(this.controlEl)); return this; }
   addExtraButton(callback) { callback(new ButtonComponent(this.controlEl)); return this; }
 }
-export class TextAreaComponent {}
+export class TextAreaComponent {
+  constructor(container) { this.inputEl = container.createEl('textarea'); }
+  setPlaceholder(value) { this.inputEl.placeholder = value; return this; }
+  setValue(value) { this.inputEl.value = value; return this; }
+  getValue() { return this.inputEl.value; }
+}
 export class TFolder {}
 export class TFile {}
 export const getLanguage = () => 'en';

@@ -3,7 +3,7 @@
  * This is for Phase 3 implementation - adding meta information after transcription
  */
 
-import { Modal, Notice, TextAreaComponent, ButtonComponent } from 'obsidian';
+import { Modal, TextAreaComponent, ButtonComponent } from 'obsidian';
 
 import { POST_PROCESSING_CONFIG } from '../config/openai/PostProcessingConfig';
 import { ErrorHandler } from '../ErrorHandler';
@@ -26,7 +26,8 @@ export class PostProcessingModal extends Modal {
 		app: App,
 		transcription: string,
 		settings: APITranscriptionSettings,
-		onSubmit: (metaInfo: TranscriptionMetaInfo | null) => void
+		onSubmit: (metaInfo: TranscriptionMetaInfo | null) => void,
+		private readonly initialContent?: string
 	) {
 		super(app);
 		this.transcription = transcription;
@@ -104,7 +105,7 @@ export class PostProcessingModal extends Modal {
 		const language = this.settings.language || 'ja';
 		const template = POST_PROCESSING_CONFIG.metaInfoTemplate[language as keyof typeof POST_PROCESSING_CONFIG.metaInfoTemplate] || POST_PROCESSING_CONFIG.metaInfoTemplate.ja;
 
-		this.metaInfoInput.setValue(template);
+		this.metaInfoInput.setValue(this.initialContent ?? template);
 		this.metaInfoInput.setPlaceholder(t('modal.postProcessing.metaInfoPlaceholder'));
 		this.metaInfoInput.inputEl.addClass('ait-meta-input-textarea');
 		this.metaInfoInput.inputEl.rows = 10;
@@ -120,7 +121,7 @@ export class PostProcessingModal extends Modal {
 		// Save button
 		const isPreTranscription = !this.transcription || this.transcription.length === 0;
 		new ButtonComponent(buttonContainer)
-			.setButtonText(isPreTranscription ? t('common.save') : t('modal.postProcessing.processButton'))
+			.setButtonText(isPreTranscription ? t('modal.postProcessing.confirmProcessing') : t('modal.postProcessing.processButton'))
 			.setCta()
 			.onClick(() => this.handleSave());
 
@@ -135,23 +136,12 @@ export class PostProcessingModal extends Modal {
 			// Get the raw content from the unified input
 			const rawContent = this.metaInfoInput.getValue().trim();
 
-			// Validate that something was entered
-			if (!rawContent) {
-				new Notice(t('modal.postProcessing.emptyInputError'));
-				return;
-			}
-
-			// Check if only template is present (user didn't add any actual info)
 			const language = this.settings.language || 'ja';
 			const template = POST_PROCESSING_CONFIG.metaInfoTemplate[language as keyof typeof POST_PROCESSING_CONFIG.metaInfoTemplate] || POST_PROCESSING_CONFIG.metaInfoTemplate.ja;
-			if (rawContent === template) {
-				new Notice(t('modal.postProcessing.templateOnlyError'));
-				return;
-			}
 
 			// Create meta info object with raw content
 			const metaInfo: TranscriptionMetaInfo = {
-				rawContent: rawContent,
+				rawContent: rawContent === template.trim() ? '' : rawContent,
 				language: this.settings.language || 'ja',
 				enablePostProcessing: true // Always true when submitting from this modal
 			};
@@ -169,8 +159,6 @@ export class PostProcessingModal extends Modal {
 	private handleCancel(): void {
 		// Close modal and cancel entire operation
 		this.close();
-		// Call onSubmit with undefined to indicate cancellation
-		// This preserves the existing metaInfo state
 		this.onSubmit(null);
 	}
 

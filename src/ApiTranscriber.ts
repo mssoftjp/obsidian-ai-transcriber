@@ -10,6 +10,8 @@ import { SUPPORTED_FORMATS } from './config/constants';
 import { getModelConfig } from './config/ModelProcessingConfig';
 import { getTranscriptionModelProfile } from './config/TranscriptionModelProfiles';
 import { TranscriptionBusyError } from './core/transcription/TranscriptionJob';
+import { estimateUploadMinutes, type UploadSourceInfo } from './core/transcription/TranscriptionJobPlan';
+import { ErrorHandler } from './ErrorHandler';
 import { t } from './i18n';
 import { Logger } from './utils/Logger';
 
@@ -22,8 +24,11 @@ import type { App, TFile } from 'obsidian';
 type TranscriptionResult = string | TranscriptionOutcome;
 type TranscriptionContinuation = (
 	result: TranscriptionResult,
-	signal: AbortSignal
-) => Promise<void>;
+	signal: AbortSignal,
+	taskId: string | null,
+	settings: APITranscriptionSettings,
+	beginSave: () => void
+) => Promise<string | void>;
 
 /**
  * Legacy APITranscriber class maintained for backward compatibility
@@ -54,7 +59,9 @@ export class APITranscriber {
 		audioFile: TFile,
 		startTime?: number,
 		endTime?: number,
-		onTranscribed?: TranscriptionContinuation
+		onTranscribed?: TranscriptionContinuation,
+		mediaDurationSeconds?: number,
+		uploadEstimate?: UploadSourceInfo
 	): Promise<TranscriptionResult> {
 		if (this.activeJob) {
 			throw new TranscriptionBusyError();
@@ -63,16 +70,20 @@ export class APITranscriber {
 		const job: ActiveTranscriptionJob = {
 			id: this.generateJobId(),
 			abortController: new AbortController(),
-			taskId: null
+			taskId: null,
+			saving: false
 		};
 		this.activeJob = job;
-		let downstreamStarted = false;
 
 		try {
+			const settings = structuredClone(this.settings);
+			this.controller.updateSettings(settings);
 			// Progress setup belongs to this job and must release ownership if it fails.
 			if (this.progressTracker) {
 				const provider = this.getProviderDisplayName();
-				const costEstimate = await this.estimateCost(audioFile, startTime, endTime);
+				// Duration informs the estimate only. Passing it as a selected range to
+				// the controller would unnecessarily disable direct upload.
+				const costEstimate = await this.estimateCost(audioFile, startTime, endTime, mediaDurationSeconds, uploadEstimate);
 
 				this.throwIfAborted(job);
 				job.taskId = this.progressTracker.startTask(
@@ -94,22 +105,26 @@ export class APITranscriber {
 				audioFile,
 				startTime,
 				endTime,
-				job.abortController.signal
+				job.abortController.signal,
+				mediaDurationSeconds
 			);
 			this.throwIfAborted(job);
 
-			// Keep the same job and AbortSignal alive through downstream processing.
-			if (onTranscribed) {
-				downstreamStarted = true;
-				await onTranscribed(result, job.abortController.signal);
+			// Finalize only the task owned by this job, using the text actually saved.
+			const savedText = await onTranscribed?.(result, job.abortController.signal, job.taskId, settings, () => {
+				// Vault.create cannot be cancelled once the write has started.
 				this.throwIfAborted(job);
+				job.saving = true;
+			});
+			this.throwIfAborted(job);
+			const resultText = savedText ?? (typeof result === 'string' ? result : result.text);
+			if (this.progressTracker && job.taskId) {
+				if (typeof result !== 'string' && result.partial) {
+					this.progressTracker.partialCompleteTask(job.taskId, resultText, result.successfulChunks);
+				} else {
+					this.progressTracker.completeTask(job.taskId, resultText);
+				}
 			}
-
-			// Extract text for progress tracker
-			const resultText = typeof result === 'string' ? result : result.text;
-
-			// Don't mark as complete here - let the modal handle completion after post-processing
-			// This keeps the task in 'processing' state at 70%
 
 			const elapsedTime = performance.now() - transcriptionStartTime;
 			this.logger.info('Transcription completed', {
@@ -125,8 +140,6 @@ export class APITranscriber {
 			const isAbortError = job.abortController.signal.aborted
 				|| (error instanceof DOMException && error.name === 'AbortError');
 			if (isAbortError) {
-
-				// Only show notice and return empty if no partial results
 				new Notice(t('notices.transcriptionCancelled'));
 
 				// Mark task as cancelled in progress tracker
@@ -138,9 +151,8 @@ export class APITranscriber {
 				return '';
 			}
 
-			// Handle other errors
-			if (downstreamStarted) {
-				throw error;
+			if (this.progressTracker && job.taskId) {
+				this.progressTracker.failTask(job.taskId, ErrorHandler.getMediaErrorMessage(error) ?? t('errors.general'));
 			}
 			throw error;
 
@@ -148,6 +160,7 @@ export class APITranscriber {
 			// Clean up
 			if (this.activeJob === job) {
 				this.activeJob = null;
+				this.controller.updateSettings(this.settings);
 			}
 		}
 	}
@@ -157,7 +170,7 @@ export class APITranscriber {
 	 */
 	cancelTranscription(): Promise<boolean> {
 		const job = this.activeJob;
-		if (!job) {
+		if (!job || job.saving || job.abortController.signal.aborted) {
 			return Promise.resolve(false);
 		}
 		job.abortController.abort();
@@ -170,6 +183,10 @@ export class APITranscriber {
 		return Promise.resolve(true);
 	}
 
+	canCancelTranscription(): boolean {
+		return this.activeJob !== null && !this.activeJob.saving && !this.activeJob.abortController.signal.aborted;
+	}
+
 	isTranscribing(): boolean {
 		return this.activeJob !== null;
 	}
@@ -179,7 +196,9 @@ export class APITranscriber {
 	 */
 	updateSettings(settings: APITranscriptionSettings): void {
 		this.settings = settings;
-		this.controller.updateSettings(settings);
+		if (!this.activeJob) {
+			this.controller.updateSettings(settings);
+		}
 	}
 
 	/**
@@ -285,25 +304,37 @@ export class APITranscriber {
 	estimateCost(
 		audioFile: TFile,
 		startTime?: number,
-		endTime?: number
+		endTime?: number,
+		mediaDurationSeconds?: number,
+		uploadEstimate?: UploadSourceInfo
 	): Promise<{ cost: number; currency: string; details: unknown }> {
 		try {
 			// Estimate from metadata without loading the audio body into memory.
 			const sizeMB = audioFile.stat.size / (1024 * 1024);
+			const approximateMinutes = audioFile.extension.toLowerCase() === 'wav'
+				? audioFile.stat.size / (16_000 * 2 * 60)
+				: sizeMB * 1.2;
 
 			// Rough estimate: 1MB ≈ 1 minute for compressed audio
-			const rangeDurationSeconds = endTime !== undefined
-				? Math.max(0, endTime - (startTime ?? 0))
-				: 0;
+			const rangeDurationSeconds = Math.max(0, (endTime ?? mediaDurationSeconds ?? 0) - (startTime ?? 0));
 			const estimatedMinutes = rangeDurationSeconds > 0
 				? rangeDurationSeconds / 60
-				: sizeMB * 1.2; // Conservative estimate
+				: approximateMinutes;
 
 			// Cost per minute based on model configuration
 			const modelConfig = getModelConfig(this.settings.model);
 			const costPerMinute = modelConfig.pricing.costPerMinute;
 			const currency = modelConfig.pricing.currency;
-			const totalCost = estimatedMinutes * costPerMinute;
+			const uploadMinutes = estimateUploadMinutes({
+				model: this.settings.model,
+				vadMode: this.settings.vadMode,
+				extension: audioFile.extension,
+				fileSizeBytes: audioFile.stat.size,
+				...uploadEstimate,
+				...(startTime !== undefined ? { startTime } : {}),
+				...(endTime !== undefined ? { endTime } : {})
+			}, estimatedMinutes * 60);
+			const totalCost = uploadMinutes * costPerMinute;
 			const roundedCost = totalCost >= 0.01
 				? Math.round(totalCost * 100) / 100
 				: Math.round(totalCost * 1_000_000) / 1_000_000;
@@ -315,9 +346,10 @@ export class APITranscriber {
 				currency,
 				details: {
 					minutes: estimatedMinutes,
+					uploadMinutes,
 					costPerMinute,
 					toString: () => t('modal.transcription.costEstimateSummary', {
-						minutes: estimatedMinutes.toFixed(1),
+						minutes: uploadMinutes.toFixed(1),
 						rate: rateDisplay
 					})
 				}

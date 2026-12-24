@@ -5,12 +5,12 @@
  * Design goals:
  * - Strong deduplication for tail loops (high confidence hallucination pattern)
  * - Avoid touching content in the middle of the transcript (reduce false positives)
- * - Tolerate minor punctuation/whitespace drift via normalization + similarity threshold
+ * - Tolerate minor punctuation/whitespace drift via normalization
  */
 import { Logger } from '../../../utils/Logger';
 
 import { splitIntoSentences } from './utils/TextSegmentation';
-import { areSimilarNormalizedText, normalizeForComparison } from './utils/TextSimilarity';
+import { normalizeForComparison } from './utils/TextSimilarity';
 
 import type { TextCleaner, CleaningResult, CleaningContext } from './interfaces/TextCleaner';
 
@@ -23,8 +23,8 @@ export interface TailRepeatConfig {
 	maxTailSentences: number;
 	/** Minimum repeat count to compress */
 	minRepeatCount: number;
-	/** Similarity threshold (0-1) after normalization */
-	similarityThreshold: number;
+	/** @deprecated Ignored: repeats must match exactly after normalization. */
+	similarityThreshold?: number;
 	/** Maximum unit size to try when detecting repeated paragraph blocks */
 	maxUnitParagraphs: number;
 	/** Maximum unit size to try when detecting repeated sentence blocks */
@@ -36,7 +36,6 @@ const DEFAULT_CONFIG: TailRepeatConfig = {
 	maxTailParagraphs: 12,
 	maxTailSentences: 40,
 	minRepeatCount: 3,
-	similarityThreshold: 0.9,
 	maxUnitParagraphs: 4,
 	maxUnitSentences: 6
 };
@@ -207,7 +206,7 @@ export class TailRepeatCleaner implements TextCleaner {
 				break;
 			}
 			const candidate = normalizedTail.slice(nextStart, nextStart + unit);
-			if (!this.areBlocksSimilar(candidate, pattern, this.config.similarityThreshold)) {
+			if (!this.areBlocksEqual(candidate, pattern)) {
 				break;
 			}
 			repeats++;
@@ -216,18 +215,9 @@ export class TailRepeatCleaner implements TextCleaner {
 		return repeats;
 	}
 
-	private areBlocksSimilar(a: string[], b: string[], threshold: number): boolean {
-		if (a.length !== b.length) {
-			return false;
-		}
-		for (let i = 0; i < a.length; i++) {
-			const left = a[i] ?? '';
-			const right = b[i] ?? '';
-			if (!areSimilarNormalizedText(left, right, threshold)) {
-				return false;
-			}
-		}
-		return true;
+	/** Different wording or numbers are distinct speech, even when most characters match. */
+	private areBlocksEqual(a: string[], b: string[]): boolean {
+		return a.length === b.length && a.every((item, index) => item === b[index]);
 	}
 
 	private splitParagraphs(text: string): string[] {

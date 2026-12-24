@@ -4,6 +4,8 @@ import { AUDIO_CONSTANTS } from '../../config/constants';
 import { COOPERATIVE_BATCH_SIZE, isAbortError, throwIfAborted, yieldToEventLoop } from '../../core/utils/CooperativeTask';
 import { Logger } from '../../utils/Logger';
 import { PathUtils } from '../../utils/PathUtils';
+import { analyzeSpeechLevels, sustainedActivity } from '../SpeechLevels';
+import { speechSampleRanges } from '../SpeechTimeline';
 import { VADError } from '../VadTypes';
 
 import type { FvadModule, FvadWasmInstance } from '../../types/global';
@@ -108,25 +110,25 @@ export class WebRTCVADProcessor implements VADProcessor {
 
 	/**
    * VAD感度モードを設定から取得
-   * 0: Quality (最も緩い)
+   * 0: Quality (keeps the most speech)
    * 1: Low bitrate
-   * 2: Aggressive (推奨)
-   * 3: Very aggressive (最も厳しい)
+   * 2: Aggressive
+   * 3: Very aggressive (rejects the most audio)
+   * Higher sensitivity must keep more speech, so it selects a lower mode.
    */
 	private getVADMode(): number {
 		const sensitivity = this.config.sensitivity;
 
-		// 0.0-1.0 の感度を 0-3 のモードにマッピング
 		if (sensitivity <= 0.25) {
-			return 0;
+			return 3;
 		}
 		if (sensitivity <= 0.5) {
-			return 1;
-		}
-		if (sensitivity <= 0.75) {
 			return 2;
 		}
-		return 3;
+		if (sensitivity <= 0.75) {
+			return 1;
+		}
+		return 0;
 	}
 
 	/**
@@ -189,15 +191,22 @@ export class WebRTCVADProcessor implements VADProcessor {
 				processData = await this.resampleTo16kHz(audioData, sampleRate, signal);
 			}
 
-			// 2. Float32 → Int16 変換
-			const int16Data = await this.convertFloat32ToInt16(processData, signal);
+			// 2. Float32 → Int16 変換 (gain affects detection only, never the output audio)
+			const levels = await analyzeSpeechLevels(processData, this.frameSize, signal);
+			const int16Data = await this.convertFloat32ToInt16(processData, signal, levels.gain);
 
 			// 3. VADで音声セグメントを検出
-			const segments = await this.detectVoiceSegments(int16Data, signal);
+			const segments = await this.detectVoiceSegments(int16Data, signal, sustainedActivity(levels));
 
 			// 4. セグメントの後処理（短い無音の結合、パディング追加など）
 			throwIfAborted(signal);
-			const processedSegments = this.postProcessSegments(segments);
+			const duration = audioData.length / sampleRate;
+			let processedSegments = this.postProcessSegments(segments, duration);
+			if (processedSegments.length === 0 && duration > 0) {
+				// Undetected speech cannot be recovered later, so keep the whole recording.
+				this.logger.info('No speech detected; keeping all audio');
+				processedSegments = [{ start: 0, end: duration }];
+			}
 
 			// 5. 音声部分を抽出
 			const processedAudio = await this.extractSpeechSegments(audioData, processedSegments, sampleRate, signal);
@@ -259,7 +268,8 @@ export class WebRTCVADProcessor implements VADProcessor {
    */
 		protected async convertFloat32ToInt16(
 			float32Data: Float32Array,
-			signal?: AbortSignal
+			signal?: AbortSignal,
+			gain = 1
 		): Promise<Int16Array> {
 			const int16Data = new Int16Array(float32Data.length);
 
@@ -268,7 +278,7 @@ export class WebRTCVADProcessor implements VADProcessor {
 					await yieldToEventLoop(signal);
 				}
 				// クリッピング: -1.0 〜 1.0 の範囲に制限
-				const sample = Math.max(-1, Math.min(1, float32Data[i] ?? 0));
+				const sample = Math.max(-1, Math.min(1, (float32Data[i] ?? 0) * gain));
 
 				// -32768 〜 32767 にスケーリング
 				int16Data[i] = sample < 0 ? sample * 32768 : sample * 32767;
@@ -278,10 +288,37 @@ export class WebRTCVADProcessor implements VADProcessor {
 		return int16Data;
 	}
 
+	/** Classify one frame. The final partial frame is padded with silence. */
+	protected isSpeechFrame(
+		fvadModule: FvadWasmInstance,
+		vadInstance: number,
+		bufferPtr: number,
+		int16Data: Int16Array,
+		frameIndex: number
+	): boolean {
+		const offset = frameIndex * this.frameSize;
+		const frame = int16Data.subarray(offset, offset + this.frameSize);
+		const heapOffset = bufferPtr >> 1;
+		fvadModule.HEAP16.set(frame, heapOffset);
+		if (frame.length < this.frameSize) {
+			fvadModule.HEAP16.fill(0, heapOffset + frame.length, heapOffset + this.frameSize);
+		}
+		const decision = fvadModule._fvad_process(vadInstance, bufferPtr, this.frameSize);
+		if (decision < 0) {
+			this.logger.warn('Frame processing error', { frameIndex });
+		}
+		// An unclassifiable frame might contain speech, so do not discard it.
+		return decision !== 0;
+	}
+
 	/**
    * 音声セグメントを検出
    */
-	private async detectVoiceSegments(int16Data: Int16Array, signal?: AbortSignal): Promise<SpeechSegment[]> {
+	private async detectVoiceSegments(
+		int16Data: Int16Array,
+		signal?: AbortSignal,
+		activity?: Uint8Array
+	): Promise<SpeechSegment[]> {
 		const fvadModule = this.fvadModule;
 		const vadInstance = this.vadInstance;
 		const bufferPtr = this.bufferPtr;
@@ -293,7 +330,8 @@ export class WebRTCVADProcessor implements VADProcessor {
 		let currentSegment: SpeechSegment | null = null;
 
 		// 30msフレームごとに処理
-		const totalFrames = Math.floor(int16Data.length / this.frameSize);
+		const totalFrames = Math.ceil(int16Data.length / this.frameSize);
+		const totalDuration = int16Data.length / AUDIO_CONSTANTS.SAMPLE_RATE;
 
 		for (let frameIndex = 0; frameIndex < totalFrames; frameIndex++) {
 			if (frameIndex > 0 && frameIndex % 256 === 0) {
@@ -301,38 +339,25 @@ export class WebRTCVADProcessor implements VADProcessor {
 			}
 			const offset = frameIndex * this.frameSize;
 
-			// フレームデータをWASMメモリにコピー
-			const frame = int16Data.subarray(offset, offset + this.frameSize);
-			fvadModule.HEAP16.set(frame, bufferPtr >> 1);
-
-			// VAD処理
-			const isSpeech = fvadModule._fvad_process(
-				vadInstance,
-				bufferPtr,
-				this.frameSize
-			);
-
-			// エラーチェック
-			if (isSpeech < 0) {
-				this.logger.warn('Frame processing error', { frameIndex });
-				continue;
-			}
+			const isSpeech = this.isSpeechFrame(fvadModule, vadInstance, bufferPtr, int16Data, frameIndex)
+				|| activity?.[frameIndex] === 1;
 
 			// 時間計算（秒）
 			const frameTime = offset / AUDIO_CONSTANTS.SAMPLE_RATE;
 			const frameDuration = this.frameSize / AUDIO_CONSTANTS.SAMPLE_RATE; // Frame duration based on sample rate
+			const frameEnd = Math.min(totalDuration, frameTime + frameDuration);
 
-			if (isSpeech === 1) {
+			if (isSpeech) {
 				// 音声検出
 				if (!currentSegment) {
 					// 新しいセグメント開始
 					currentSegment = {
 						start: frameTime,
-						end: frameTime + frameDuration
+						end: frameEnd
 					};
 				} else {
 					// 既存セグメントを延長
-					currentSegment.end = frameTime + frameDuration;
+					currentSegment.end = frameEnd;
 				}
 			} else {
 				// 無音検出
@@ -356,7 +381,10 @@ export class WebRTCVADProcessor implements VADProcessor {
 	/**
    * セグメントの後処理
    */
-	protected postProcessSegments(segments: SpeechSegment[]): SpeechSegment[] {
+	protected postProcessSegments(
+		segments: SpeechSegment[],
+		totalDuration = Number.POSITIVE_INFINITY
+	): SpeechSegment[] {
 		if (segments.length === 0) {
 			return segments;
 		}
@@ -392,11 +420,19 @@ export class WebRTCVADProcessor implements VADProcessor {
 			// パディングを追加（音声の前後に少し余裕を持たせる）
 			// 結合されたセグメントに対しては、最初と最後にのみパディングを追加
 			segment.start = Math.max(0, segment.start - speechPadding);
-			segment.end += speechPadding;
+			segment.end = Math.min(totalDuration, segment.end + speechPadding);
 
-			// 最小セグメント長のチェック
-			const duration = segment.end - segment.start;
-			if (duration >= this.config.minSpeechDuration) {
+			// Give very short speech more context instead of discarding it.
+			if (segment.end - segment.start < this.config.minSpeechDuration) {
+				segment.end = Math.min(totalDuration, segment.start + this.config.minSpeechDuration);
+				segment.start = Math.max(0, Math.min(segment.start, segment.end - this.config.minSpeechDuration));
+			}
+
+			// Padding can make neighbours meet; overlapping segments would duplicate audio.
+			const previous = processed[processed.length - 1];
+			if (previous && segment.start <= previous.end) {
+				previous.end = Math.max(previous.end, segment.end);
+			} else {
 				processed.push(segment);
 			}
 		}
@@ -417,21 +453,10 @@ export class WebRTCVADProcessor implements VADProcessor {
 			return Promise.resolve(new Float32Array(0));
 		}
 
-		// 各セグメントのサンプル数を計算
-		let totalSamples = 0;
-		const segmentRanges: Array<{ start: number; end: number }> = [];
-
-		for (const segment of segments) {
-			const startSample = Math.floor(segment.start * sampleRate);
-			const endSample = Math.min(
-				originalAudio.length,
-				Math.ceil(segment.end * sampleRate)
-			);
-
-			if (startSample < endSample) {
-				segmentRanges.push({ start: startSample, end: endSample });
-				totalSamples += endSample - startSample;
-			}
+		const segmentRanges = speechSampleRanges(segments, sampleRate, originalAudio.length);
+		const totalSamples = segmentRanges.reduce((sum, range) => sum + (range.end - range.start), 0);
+		if (segmentRanges.length === 1 && totalSamples === originalAudio.length) {
+			return originalAudio;
 		}
 
 		// 結果配列を作成

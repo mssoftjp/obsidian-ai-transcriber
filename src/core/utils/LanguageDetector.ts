@@ -13,7 +13,7 @@ export class LanguageDetector {
 	 */
 	static detectLanguage(text: string): DetectedLanguage {
 		// Regular expressions for language detection
-		const japaneseRegex = /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]/g;
+		const japaneseRegex = /[\u3040-\u309F\u30A0-\u30FF]/g;
 		const chineseOnlyRegex = /[\u4E00-\u9FFF]/g;
 		const englishRegex = /[a-zA-Z]/g;
 		const koreanRegex = /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/g; // Hangul
@@ -23,7 +23,7 @@ export class LanguageDetector {
 			const englishMatches = (text.match(englishRegex) ?? []).length;
 			const koreanMatches = (text.match(koreanRegex) ?? []).length;
 
-		const textLength = text.length;
+		const textLength = Math.max(1, text.length);
 
 		// 韓国語文字（ハングル）があれば韓国語
 		if (koreanMatches > textLength * 0.1) {
@@ -31,7 +31,7 @@ export class LanguageDetector {
 		}
 
 		// 日本語特有の文字（ひらがな・カタカナ）があれば日本語
-		if (japaneseMatches > textLength * 0.1) {
+		if (japaneseMatches > 0 && japaneseMatches + chineseMatches > textLength * 0.1) {
 			return 'ja';
 		}
 
@@ -98,7 +98,7 @@ export class LanguageDetector {
 		korean: number;
 		other: number;
 	} {
-		const japaneseRegex = /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]/g;
+		const japaneseRegex = /[\u3040-\u309F\u30A0-\u30FF]/g;
 		const chineseOnlyRegex = /[\u4E00-\u9FFF]/g;
 		const englishRegex = /[a-zA-Z]/g;
 		const koreanRegex = /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/g;
@@ -108,14 +108,14 @@ export class LanguageDetector {
 			const englishMatches = (text.match(englishRegex) ?? []).length;
 			const koreanMatches = (text.match(koreanRegex) ?? []).length;
 
-		const textLength = text.length;
+		const textLength = Math.max(1, text.length);
 
 		return {
 			japanese: japaneseMatches / textLength,
 			english: englishMatches / textLength,
-			chinese: (chineseMatches - japaneseMatches) / textLength, // Exclude kanji used in Japanese
+			chinese: chineseMatches / textLength,
 			korean: koreanMatches / textLength,
-			other: (textLength - japaneseMatches - englishMatches - (chineseMatches - japaneseMatches) - koreanMatches) / textLength
+			other: (textLength - japaneseMatches - englishMatches - chineseMatches - koreanMatches) / textLength
 		};
 	}
 }

@@ -1,15 +1,18 @@
 import { Modal, Notice, TFolder, Platform, Setting, getLanguage, ButtonComponent, normalizePath, type App, type Component, type TFile, type TextComponent } from 'obsidian';
 
 import { PostProcessingService } from '../application/services/PostProcessingService';
-import { FileTypeUtils } from '../config/constants';
+import { APP_LIMITS, FileTypeUtils } from '../config/constants';
 import { MODEL_OPTIONS, getModelOption } from '../config/ModelOptions';
 import { getTranscriptionModelProfile } from '../config/TranscriptionModelProfiles';
+import { CLIENT_MEDIA_BUDGET } from '../core/audio/MediaWorkBudget';
+import { pcmWaveInfo } from '../core/audio/UploadPolicy';
+import { TranscriptionBusyError } from '../core/transcription/TranscriptionJob';
+import { createTranscriptionJobPlan, estimateUploadMinutes, type UploadSourceInfo } from '../core/transcription/TranscriptionJobPlan';
 import { createTranslationMetadata } from '../core/transcription/TranslationUtils';
-import { LoadingAnimation } from '../core/utils/LoadingAnimation';
-import { SimpleProgressCalculator } from '../core/utils/SimpleProgressCalculator';
 import { ErrorHandler } from '../ErrorHandler';
 import { t } from '../i18n';
 import { readMediaDuration } from '../infrastructure/audio/MediaDuration';
+import { prepareUploadSource } from '../infrastructure/audio/VideoAudio';
 import { TempFileManager } from '../infrastructure/storage/TempFileManager';
 import { TranscriptionNoteWriter } from '../infrastructure/storage/TranscriptionNoteWriter';
 import { Logger } from '../utils/Logger';
@@ -28,25 +31,19 @@ import type { APITranscriber } from '../ApiTranscriber';
 import type { TranscriptionMetaInfo } from '../core/transcription/TranscriptionTypes';
 import type { WakeLockSentinel } from '../types/global';
 
-interface CompletedTranscription {
-	transcription: string;
-	modelUsed: string;
-	isPartialResult: boolean;
-}
-
 // The preview needs an amplitude envelope, not playback-quality PCM.
 const WAVEFORM_PREVIEW_SAMPLE_RATE = 8000;
 
 export class APITranscriptionModal extends Modal {
-	private parentComponent: Component;
 	private transcriber: APITranscriber;
 	private audioFile: TFile;
 	private settings: APITranscriptionSettings;
 	private isTranscribing = false;
 	private costEl!: HTMLElement;
 	private timeRangeEl!: HTMLElement;
-	private startTimeInput!: HTMLInputElement;
-	private endTimeInput!: HTMLInputElement;
+	// Keep media precision independently of the whole seconds displayed in the fields.
+	private rangeStart = 0;
+	private rangeEnd: number | undefined;
 	private startHourInput!: HTMLInputElement;
 	private startMinInput!: HTMLInputElement;
 	private startSecInput!: HTMLInputElement;
@@ -55,6 +52,7 @@ export class APITranscriptionModal extends Modal {
 	private endSecInput!: HTMLInputElement;
 	private enableTimeRange = false;
 	private audioDuration = 0;
+	private uploadEstimate?: UploadSourceInfo;
 	private progressTracker: ProgressTracker | null;
 	private processInBackground = false;
 	private waveformSelector: AudioWaveformSelector | null = null;
@@ -68,16 +66,13 @@ export class APITranscriptionModal extends Modal {
 	private metadataAbortController: AbortController | null = null;
 	private metaInfo: TranscriptionMetaInfo | null = null;
 	private saveSettings: (() => Promise<void>) | null = null;
-	private progressListenerUnsubscribe: (() => void) | null = null;
-	private progressCalculator: SimpleProgressCalculator | null = null;
-	private loadingAnimation: LoadingAnimation;
 	private logger: Logger;
 	private tempSessionId: string | null;
 	private tempCleanupStarted = false;
 
 	constructor(
 		app: App,
-		parentComponent: Component,
+		_parentComponent: Component,
 		transcriber: APITranscriber,
 		audioFile: TFile,
 		settings: APITranscriptionSettings,
@@ -86,14 +81,12 @@ export class APITranscriptionModal extends Modal {
 		tempSessionId?: string
 	) {
 		super(app);
-		this.parentComponent = parentComponent;
 		this.transcriber = transcriber;
 		this.audioFile = audioFile;
 		this.settings = settings;
 		this.progressTracker = progressTracker ?? null;
 		this.saveSettings = saveSettings ?? null;
 		this.tempSessionId = tempSessionId ?? null;
-		this.loadingAnimation = this.parentComponent.addChild(new LoadingAnimation());
 		this.logger = Logger.getLogger('APITranscriptionModal');
 					this.logger.debug('APITranscriptionModal created', {
 						fileName: audioFile.name,
@@ -106,22 +99,6 @@ export class APITranscriptionModal extends Modal {
 		contentEl.empty();
 		this.logger.debug('Opening transcription modal');
 		this.modalEl.addClass('ai-transcriber-modal');
-
-		// Initialize progress calculator
-		this.progressCalculator = new SimpleProgressCalculator(this.settings.postProcessingEnabled);
-
-		// Register progress listener
-		const progressTracker = this.progressTracker;
-		if (progressTracker) {
-			this.progressListenerUnsubscribe = progressTracker.addListener((task) => {
-				if (task?.status === 'processing') {
-					// Use unified percentage from progress tracker
-					const percentage = progressTracker.getProgressPercentage();
-					this.updateProgress(percentage);
-				}
-			});
-			this.logger.debug('Progress listener registered');
-		}
 
 		this.setTitle(t('modal.transcription.title'));
 
@@ -179,7 +156,7 @@ export class APITranscriptionModal extends Modal {
 
 		// Show warning for large files
 		const sizeMB = this.audioFile.stat.size / (1024 * 1024);
-		if (sizeMB > 500) {
+		if (sizeMB > APP_LIMITS.LARGE_FILE_WARNING_SIZE_MB) {
 			fileInfo.createDiv({
 				text: t('modal.transcription.largeFileWarning', { size: sizeMB.toFixed(1) }),
 				cls: 'file-size-warning'
@@ -215,14 +192,12 @@ export class APITranscriptionModal extends Modal {
 		});
 		this.normalCancelBtn.onclick = () => this.close();
 
-		// 処理中のキャンセルボタン（モバイルのみ、非表示で開始）
-		// デスクトップではバックグラウンド処理のためモーダルがすぐ閉じるので不要
 		if (Platform.isMobile) {
 			this.cancelBtn = buttonContainer.createEl('button', {
 				text: t('common.cancel'),
 				cls: 'mod-warning ait-hidden'
 			});
-			this.cancelBtn.onclick = () => this.cancelTranscription();
+			this.cancelBtn.onclick = () => this.close();
 		}
 
 		// 文字起こし開始ボタン（右側）
@@ -252,15 +227,17 @@ export class APITranscriptionModal extends Modal {
 				}
 			}
 
-			let adjustedMinutes = actualMinutes;
-
-				// Apply time range selection if enabled
-				if (this.enableTimeRange && this.audioDuration > 0) {
-					const { startTime, endTime } = this.getTimeRange();
-					const selectedDuration = (endTime ?? this.audioDuration) - (startTime ?? 0);
-					const durationRatio = selectedDuration / this.audioDuration;
-					adjustedMinutes = adjustedMinutes * durationRatio;
-				}
+			const { startTime, endTime } = this.getUploadRange();
+			const plan = {
+				model: profile.id,
+				vadMode: this.settings.vadMode,
+				extension: this.audioFile.extension,
+				fileSizeBytes: this.audioFile.stat.size,
+				...this.uploadEstimate,
+				...(startTime !== undefined ? { startTime } : {}),
+				...(endTime !== undefined ? { endTime } : {})
+			};
+			const adjustedMinutes = estimateUploadMinutes(plan, (endTime ?? actualMinutes * 60) - (startTime ?? 0));
 
 			// Calculate cost
 			const adjustedCost = Math.round(adjustedMinutes * pricePerMinute * 1_000_000) / 1_000_000;
@@ -271,7 +248,10 @@ export class APITranscriptionModal extends Modal {
 					: 6;
 
 			// Build details string
-			const adjustedDetails = `${adjustedMinutes.toFixed(1)} minutes @ $${pricePerMinute}/min (${profile.displayName})`;
+			const adjustedDetails = t('modal.transcription.costEstimateSummary', {
+				minutes: adjustedMinutes.toFixed(1),
+				rate: `$${pricePerMinute}`
+			});
 
 			// Clear and rebuild cost element
 			this.costEl.empty();
@@ -283,8 +263,11 @@ export class APITranscriptionModal extends Modal {
 			valueSpan.setText(`$${adjustedCost.toFixed(costPrecision)} USD`);
 
 			const detailsEl = this.costEl.createEl('small', { cls: 'cost-details' });
-			detailsEl.setText(adjustedDetails);
-			if (this.settings.postProcessingEnabled) {
+			const audioSize = this.uploadEstimate?.audioOnly && createTranscriptionJobPlan(plan).mode === 'direct'
+				? ' · ' + t('modal.transcription.audioUploadSize', { size: this.formatFileSize(plan.fileSizeBytes) })
+				: '';
+			detailsEl.setText(`${adjustedDetails} (${profile.displayName})${audioSize}`);
+			if (this.settings.postProcessingEnabled && !profile.capabilities.timestamps) {
 				const extraCostEl = this.costEl.createEl('small', { cls: 'cost-details' });
 				extraCostEl.setText(t('modal.transcription.additionalProcessingCostNote'));
 			}
@@ -309,6 +292,8 @@ export class APITranscriptionModal extends Modal {
 		}
 
 		this.settings.model = option.model;
+		this.transcriber.updateSettings(this.settings);
+		this.updateRelatedInfoButton();
 
 		try {
 			if (this.saveSettings) {
@@ -323,47 +308,17 @@ export class APITranscriptionModal extends Modal {
 		void this.displayCostEstimate();
 	}
 
-	private async cancelTranscription() {
-		if (!this.isTranscribing) {
-			return;
-		}
-
-		this.updateStatus(t('modal.transcription.processing'));
-
-		try {
-			const cancelled = await this.transcriber.cancelTranscription();
-			if (!cancelled) {
-				return;
-			}
-			this.updateStatus(t('statusBar.cancelled'));
-
-			// Reset button states
-			this.isTranscribing = false;
-			if (this.transcribeBtn) {
-				this.transcribeBtn.setDisabled(false);
-				this.transcribeBtn.buttonEl.removeClass('ait-hidden');
-			}
-			// normalCancelBtn is always visible on desktop
-			if (this.cancelBtn) {
-				this.cancelBtn.classList.add('ait-hidden');
-			}
-
-			// Close modal after a short delay
-			this.getTimerWindow().setTimeout(() => {
-				this.close();
-			}, 1000);
-		} catch (error) {
-			this.logger.error('Failed to cancel transcription', error);
-			this.updateStatus(t('common.failed'));
-		}
-	}
-
 	private async requestWakeLock() {
 		if (!Platform.isMobile) {
 			return;
 		}
 		try {
-			this.wakeLock = await navigator.wakeLock.request('screen');
+			const lock = await navigator.wakeLock.request('screen');
+			if (this.isTranscribing && this.modalEl.isConnected) {
+				this.wakeLock = lock;
+			} else {
+				await lock.release();
+			}
 		} catch (err) {
 			this.logger.warn('Failed to acquire wake lock', err);
 		}
@@ -390,266 +345,127 @@ export class APITranscriptionModal extends Modal {
 		this.tempSessionId = null;
 	}
 
-	private async startTranscription() {
+	private showBusyNotice(): void {
+		const task = this.progressTracker?.getCurrentTask();
+		const file = task?.status === 'processing' ? task.inputFileName : undefined;
+		new Notice([t('statusBar.processing'), file].filter(Boolean).join(': '));
+	}
+
+	private async startTranscription(): Promise<void> {
 		if (this.isTranscribing) {
 			return;
 		}
-
-		this.isTranscribing = true;
-
-		// Update button states
-		if (this.transcribeBtn) {
-			this.transcribeBtn.setDisabled(true);
-			this.transcribeBtn.buttonEl.addClass('ait-hidden');
-		}
-		// normalCancelBtn is always visible on desktop
-		if (this.cancelBtn) {
-			this.cancelBtn.classList.remove('ait-hidden');
-		}
-
-		// If background processing is enabled, close modal and continue
-		if (this.processInBackground && this.progressTracker) {
-			await this.requestWakeLock();
-			new Notice(t('notices.backgroundProcessingStarted'));
-			this.close();
-
-			// Continue processing in background
-			void this.performTranscriptionInBackground().finally(async () => {
-				this.releaseWakeLock();
-				this.isTranscribing = false;
-				await this.cleanupTemporarySession();
-			});
+		if (this.transcriber.isTranscribing()) {
+			this.showBusyNotice();
 			return;
 		}
 
-		await this.requestWakeLock();
-
 		try {
-			// Only perform transcription
-			await this.performTranscriptionOnly();
+			const { startTime, endTime } = this.getUploadRange();
+			if (this.audioDuration > CLIENT_MEDIA_BUDGET.maxDurationSeconds
+				&& !FileTypeUtils.isVideoFile(this.audioFile.extension)
+				&& (startTime !== undefined || endTime !== undefined
+					|| !getTranscriptionModelProfile(this.settings.model).capabilities.originalDirectUpload)) {
+				new Notice(t('errors.messages.mediaWorkBudgetExceeded'));
+				return;
+			}
+			this.isTranscribing = true;
+			this.transcribeBtn?.setDisabled(true);
+			this.transcribeBtn?.buttonEl.addClass('ait-hidden');
+			if (this.cancelBtn) {
+				this.normalCancelBtn?.classList.add('ait-hidden');
+			}
+			this.cancelBtn?.classList.remove('ait-hidden');
+
+			// Claim the job before closing the modal or awaiting a wake lock.
+			const operation = this.transcribeAndInsert(startTime, endTime);
+			if (this.processInBackground) {
+				new Notice(t('notices.backgroundProcessingStarted'));
+				this.close();
+			} else {
+				void this.requestWakeLock();
+			}
+			const notice = await operation;
+			this.isTranscribing = false;
+			if (notice) {
+				new Notice(notice, 5000);
+			}
+			if (!this.processInBackground && this.modalEl.isConnected) {
+				this.close();
+			}
 		} catch (error) {
-			const userError = ErrorHandler.handleError(error as Error, 'API transcription');
-			this.updateStatus(userError.title);
-			ErrorHandler.displayError(userError);
+			if (error instanceof TranscriptionBusyError) {
+				this.showBusyNotice();
+			} else {
+				ErrorHandler.displayError(ErrorHandler.handleError(error as Error, 'API transcription'));
+			}
 		} finally {
 			this.isTranscribing = false;
 			this.releaseWakeLock();
-
-			// Reset button states
-			if (this.transcribeBtn) {
-				this.transcribeBtn.setDisabled(false);
-				this.transcribeBtn.buttonEl.removeClass('ait-hidden');
-			}
-			// normalCancelBtn is always visible on desktop
-			if (this.cancelBtn) {
-				this.cancelBtn.classList.add('ait-hidden');
-			}
-			if (!this.modalEl.isConnected) {
+			if (this.modalEl.isConnected) {
+				this.transcribeBtn?.setDisabled(false);
+				this.transcribeBtn?.buttonEl.removeClass('ait-hidden');
+				this.normalCancelBtn?.classList.remove('ait-hidden');
+				this.cancelBtn?.classList.add('ait-hidden');
+			} else {
 				await this.cleanupTemporarySession();
 			}
 		}
-	}
-
-	/**
-	 * Perform transcription in background
-	 */
-	private async performTranscriptionInBackground() {
-		// Ensure progress calculator is initialized
-		const progressCalculator = this.progressCalculator ?? new SimpleProgressCalculator(this.settings.postProcessingEnabled);
-		this.progressCalculator = progressCalculator;
-
-		try {
-			// Get time range if enabled
-			const { startTime, endTime } = this.getTimeRange();
-
-			const completed = await this.transcribeAndInsert(
-				startTime,
-				endTime,
-				true,
-				() => {
-					if (this.progressTracker) {
-						const currentTask = this.progressTracker.getCurrentTask();
-						if (currentTask) {
-							const progress = progressCalculator.postProcessingProgress('start');
-							this.progressTracker.updateProgress(currentTask.id, currentTask.completedChunks, t('modal.transcription.postProcessing'), progress);
-						}
-					}
-				}
-			);
-			if (!completed) {
-				return;
-			}
-			const { transcription, isPartialResult } = completed;
-
-				// Update to 100% after completion
-				if (this.progressTracker) {
-					const currentTask = this.progressTracker.getCurrentTask();
-					if (currentTask) {
-						const progress = progressCalculator.completionProgress();
-						this.progressTracker.updateProgress(currentTask.id, currentTask.completedChunks, t('common.completed'), progress);
-					}
-				}
-
-			// Mark task as complete in progress tracker
-			if (this.progressTracker) {
-				const currentTask = this.progressTracker.getCurrentTask();
-				if (currentTask) {
-					if (isPartialResult) {
-						// Mark as partial
-						this.progressTracker.updateTaskStatus(currentTask.id, 'partial');
-					} else {
-						// Mark as complete
-						this.progressTracker.completeTask(currentTask.id, transcription);
-					}
-				}
-			}
-
-			// Show completion notice
-			const charCount = transcription.length;
-			if (isPartialResult) {
-				new Notice(t('notices.partialTranscriptionComplete', { count: charCount.toString() }));
-			} else {
-				new Notice(t('notices.transcriptionCompleteDetailed', { count: charCount.toString(), details: '' }));
-			}
-
-		} catch (error) {
-			const userError = ErrorHandler.handleError(error as Error, 'Background transcription');
-			ErrorHandler.displayError(userError);
-
-			// Mark task as failed in progress tracker
-			if (this.progressTracker) {
-				const currentTask = this.progressTracker.getCurrentTask();
-				if (currentTask) {
-					this.progressTracker.failTask(currentTask.id, userError.message);
-				}
-			}
-		}
-	}
-
-	/**
-	 * Stage 1 only: Audio → Transcription text
-	 */
-	private async performTranscriptionOnly() {
-		this.updateStatus(t('modal.transcription.transcribing'));
-		this.updateProgress(10);
-
-		// Check API connection
-		const isConnected = await this.transcriber.checkApiConnection();
-		if (!isConnected) {
-			throw new Error(t('errors.messages.apiConnectionFailedDetailed'));
-		}
-
-		// Show appropriate message based on file type
-		const fileExt = this.audioFile.extension.toLowerCase();
-		const isVideo = FileTypeUtils.isVideoFile(fileExt);
-		this.updateStatus(isVideo ? t('modal.transcription.extractingAudio') : t('modal.transcription.preparingAudio'));
-		this.updateProgress(20);
-
-		// Get time range if enabled
-		const { startTime, endTime } = this.getTimeRange();
-
-		// Progress is now handled by ProgressTracker listener
-
-		this.updateStatus(t('modal.transcription.transcribing'));
-
-		const isPostProcessingEnabled = this.settings.postProcessingEnabled && this.metaInfo?.enablePostProcessing === true;
-		const completed = await this.transcribeAndInsert(
-			startTime,
-			endTime,
-			false,
-			() => {
-				const saveProgress = isPostProcessingEnabled ? 70 : 80;
-				this.updateStatus(t('modal.transcription.savingResults'));
-				this.updateProgress(saveProgress);
-			}
-		);
-		if (!completed) {
-			return;
-		}
-		const { transcription, modelUsed, isPartialResult } = completed;
-
-		// Only update to 100% if post-processing is not happening (it will be updated in insertTranscription)
-		const shouldShowCompletionNotice = !this.settings.postProcessingEnabled || !this.metaInfo?.enablePostProcessing;
-
-		if (shouldShowCompletionNotice) {
-			const charCount = transcription.length.toString();
-			if (isPartialResult) {
-				this.updateStatus(t('modal.transcription.partialResult'));
-				new Notice(t('notices.partialTranscriptionComplete', { count: charCount }), 5000);
-				} else {
-					this.updateStatus(t('modal.transcription.completed'));
-					const modelInfo = isPostProcessingEnabled
-						? t('notices.postProcessingSuffix', { model: modelUsed || this.settings.model })
-						: '';
-					new Notice(t('notices.transcriptionCompleteDetailed', { count: charCount, details: modelInfo }), 5000);
-				}
-			this.updateProgress(100);
-		}
-
-		this.getTimerWindow().setTimeout(() => {
-			this.close();
-		}, 2000);
 	}
 
 	private async transcribeAndInsert(
 		startTime: number | undefined,
-		endTime: number | undefined,
-		allowEmptyPartial: boolean,
-		beforeInsert: () => void
-	): Promise<CompletedTranscription | null> {
-		let completed: CompletedTranscription | null = null;
-		await this.transcriber.transcribe(
+		endTime: number | undefined
+	): Promise<string | null> {
+		const metaInfo = this.settings.postProcessingEnabled && this.metaInfo?.enablePostProcessing === true
+			? { ...this.metaInfo, language: this.settings.language }
+			: null;
+		let notice: string | null = null;
+		const outcome = await this.transcriber.transcribe(
 			this.audioFile,
 			startTime,
 			endTime,
-			async (result, signal) => {
-				const details: CompletedTranscription = typeof result === 'string'
-					? {
-						transcription: result,
-						modelUsed: this.settings.model,
-						isPartialResult: false
-					}
-					: {
-						transcription: result.text,
-						modelUsed: result.modelUsed,
-						isPartialResult: result.partial === true
-					};
-
-				const hasText = details.transcription.trim().length > 0;
-				if (!hasText && !(allowEmptyPartial && details.isPartialResult)) {
+			async (result, signal, taskId, settings, beginSave) => {
+				const text = typeof result === 'string' ? result : result.text;
+				const model = typeof result === 'string' ? settings.model : result.modelUsed;
+				const partial = typeof result !== 'string' && result.partial === true;
+				if (!text.trim()) {
 					throw new Error(t('errors.messages.noTranscriptionText'));
 				}
-
-				beforeInsert();
-				await this.insertTranscription(
-					details.transcription,
-					details.modelUsed,
-					details.isPartialResult,
-					signal
-				);
-				completed = details;
-			}
+				const saved = await this.insertTranscription(text, model, partial, signal, taskId, settings, metaInfo, beginSave);
+				const count = saved.text.length.toString();
+				notice = partial
+					? t('notices.partialTranscriptionComplete', { count })
+					: t('notices.transcriptionCompleteDetailed', { count, details: saved.details });
+				return saved.text;
+			},
+			this.audioDuration > 0 ? this.audioDuration : undefined,
+			this.uploadEstimate
 		);
-		return completed;
+		return outcome === '' ? null : notice;
 	}
 
+	private getUploadRange() {
+		const range = this.getTimeRange();
+		if (this.audioDuration > 0 && range.startTime === 0 && range.endTime === this.audioDuration) {
+			return { startTime: undefined, endTime: undefined };
+		}
+		return range;
+	}
 
-	/**
-	 * Helper methods for two-stage processing
-	 */
 	private getTimeRange(): { startTime: number | undefined, endTime: number | undefined } {
 		let startTime: number | undefined;
 		let endTime: number | undefined;
 
 		if (this.enableTimeRange) {
-			startTime = this.parseTimeString(this.startTimeInput.value);
-			endTime = this.parseTimeString(this.endTimeInput.value);
+			startTime = this.rangeStart;
+			endTime = this.rangeEnd;
 
-			if (endTime > 0 && startTime >= endTime) {
+			if (endTime !== undefined && startTime >= endTime) {
 				throw new Error(t('errors.messages.invalidTimeRange'));
 			}
 
-			if (this.audioDuration > 0 && endTime > this.audioDuration) {
+			if (endTime !== undefined && this.audioDuration > 0 && endTime > this.audioDuration) {
 				throw new Error(t('errors.messages.endTimeExceedsDuration', {
 					end: this.formatTime(endTime),
 					duration: this.formatTime(this.audioDuration)
@@ -660,109 +476,64 @@ export class APITranscriptionModal extends Modal {
 		return { startTime, endTime };
 	}
 
-
-
 	private async insertTranscription(
 		transcription: string,
 		modelUsed: string,
 		isPartialResult: boolean,
-		signal: AbortSignal
-	) {
+		signal: AbortSignal,
+		taskId: string | null,
+		settings: APITranscriptionSettings,
+		metaInfo: TranscriptionMetaInfo | null,
+		beginSave: () => void
+	): Promise<{ text: string; details: string }> {
 		this.throwIfOperationAborted(signal);
-		this.logger.info('Starting transcription insertion', {
-			modelUsed,
-			transcriptionLength: transcription.length,
-			postProcessingEnabled: this.settings.postProcessingEnabled
-			});
-
-			// Check if post-processing is enabled and meta info was provided
-			const metaInfo = this.metaInfo;
-				const isPostProcessingEnabled = this.settings.postProcessingEnabled && metaInfo?.enablePostProcessing === true;
-				if (isPostProcessingEnabled) {
-					try {
-						this.updateStatus(t('modal.transcription.postProcessing'));
-					// Update progress using unified calculator
-					if (this.progressCalculator) {
-						this.updateProgress(this.progressCalculator.postProcessingProgress('start'));
-					}
-
-				const postProcessingService = new PostProcessingService(this.settings);
-
-				// Processing stage - delay slightly so user can see 70%
-				await this.delay(300, signal);
-				if (this.progressCalculator) {
-					this.updateProgress(this.progressCalculator.postProcessingProgress('processing'));
-					// Update progress tracker for background processing
-					if (this.progressTracker && this.processInBackground) {
-						const currentTask = this.progressTracker.getCurrentTask();
-						if (currentTask) {
-							this.progressTracker.updateProgress(currentTask.id, currentTask.completedChunks, 'Processing', 80);
-						}
-					}
-				}
-
-					const processed = await postProcessingService.processTranscription(
-						transcription,
-						metaInfo,
-						this.getContextualCorrectionsForPostProcessing(),
-						signal
-					);
+		const updateProgress = (percentage: number): void => {
+			const task = this.progressTracker?.getCurrentTask();
+			if (task?.id === taskId) {
+				this.progressTracker?.updateProgress(task.id, task.completedChunks, undefined, percentage);
+			}
+		};
+		let details = '';
+		const preserveStructure = isPartialResult || getTranscriptionModelProfile(settings.model).capabilities.timestamps
+			|| modelUsed === 'whisper-1-ts';
+		if (settings.postProcessingEnabled && metaInfo?.enablePostProcessing && preserveStructure) {
+			new Notice(t('notices.postProcessingSkipped'));
+		} else if (settings.postProcessingEnabled && metaInfo?.enablePostProcessing) {
+			try {
+				updateProgress(80);
+				const processed = await new PostProcessingService(settings).processTranscription(
+					transcription, metaInfo, this.getContextualCorrectionsForPostProcessing(settings), signal
+				);
 				this.throwIfOperationAborted(signal);
-
-				// Use processed text
-				transcription = processed.processedText;
-
-				// Post-processing done
-				if (this.progressCalculator) {
-					this.updateProgress(this.progressCalculator.postProcessingProgress('done'));
-					// Update progress tracker for background processing
-					if (this.progressTracker && this.processInBackground) {
-						const currentTask = this.progressTracker.getCurrentTask();
-						if (currentTask) {
-							this.progressTracker.updateProgress(currentTask.id, currentTask.completedChunks, t('modal.transcription.postProcessingCompleted'), 90);
-						}
+				const { modelUsed: postModel, fallbackCount } = processed.processingResult;
+				if (postModel === 'none') {
+					new Notice(t('notices.postProcessingFailed'));
+				} else {
+					transcription = processed.processedText;
+					if ((fallbackCount ?? 0) > 0) {
+						new Notice(`${t('modal.transcription.postProcessing')}: ${t('common.partial')}`);
+					} else {
+						details = t('notices.postProcessingSuffix', { model: postModel });
 					}
 				}
-
-				this.updateStatus(t('modal.transcription.completed'));
-				// Remove duplicate notice - the main completion notice will be shown later
-
-				// Don't update to 100% yet - wait until file is saved
 			} catch (error) {
-				if (signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+				if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
 					throw error;
 				}
-				this.logger.error('Post-processing failed', error);
+				this.logger.warn('Post-processing failed; retaining source transcription');
 				new Notice(t('notices.postProcessingFailed'));
-				// Update to 90% on error (ready for save)
-				if (this.progressCalculator) {
-					this.updateProgress(this.progressCalculator.postProcessingProgress('done'));
-				}
-			}
-		} else {
-			// No meta info provided, use original transcription as-is
-			// Jump to 90% without post-processing
-			if (this.progressCalculator) {
-				this.updateProgress(90);
-				// Update progress tracker for background processing
-				if (this.progressTracker && this.processInBackground) {
-					const currentTask = this.progressTracker.getCurrentTask();
-					if (currentTask) {
-						this.progressTracker.updateProgress(currentTask.id, currentTask.completedChunks, 'Ready to save', 90);
-					}
-				}
 			}
 		}
-
+		updateProgress(90);
 		const fileTimestamp = this.getLocalFilenameTimestamp();
 		const fileName = `AI-Transcription-${this.audioFile.basename}-${fileTimestamp}.md`;
-		const outputFolder = this.getNormalizedOutputFolder();
+		const outputFolder = this.getNormalizedOutputFolder(settings);
 		const requestedPath = normalizePath(outputFolder ? `${outputFolder}/${fileName}` : fileName);
 		const localTimestamp = this.getLocalTimestamp();
 		const providerName = modelUsed ? this.getModelDisplayName(modelUsed) : this.transcriber.getProviderDisplayName();
 		let formattedTranscription: string;
 
-		switch (this.settings.outputFormat) {
+		switch (settings.outputFormat) {
 		case 'callout':
 			formattedTranscription = `\n> [!note] AI Transcription - ${this.audioFile.name}\n> Generated by: ${providerName}\n> Date: ${localTimestamp}\n>\n${transcription.split('\n').map(line => `> ${line}`).join('\n')}\n\n`;
 			break;
@@ -782,15 +553,18 @@ export class APITranscriptionModal extends Modal {
 			}
 			this.throwIfOperationAborted(signal);
 			const writer = new TranscriptionNoteWriter(this.app);
+			beginSave();
+			this.cancelBtn?.classList.add('ait-hidden');
+			updateProgress(95);
 			const result = await writer.create({
 				requestedPath,
 				content: formattedTranscription,
 				signal,
 				frontmatter: {
-					transcription_status: 'complete',
+					transcription_status: isPartialResult ? 'partial' : 'complete',
 					transcription_timestamp: localTimestamp,
 					audio_source: this.audioFile.name,
-					model_used: modelUsed || this.settings.model,
+					model_used: modelUsed || settings.model,
 					character_count: transcription.length
 				}
 			});
@@ -808,14 +582,10 @@ export class APITranscriptionModal extends Modal {
 		}
 
 		this.throwIfOperationAborted(signal);
-		if (this.progressTracker) {
-			const currentTask = this.progressTracker.getCurrentTask();
-			if (currentTask) {
-				this.progressTracker.setOutputFilePath(currentTask.id, filePath);
-			}
+		if (taskId) {
+			this.progressTracker?.setOutputFilePath(taskId, filePath);
 		}
 
-		this.throwIfOperationAborted(signal);
 		try {
 			const leaf = this.app.workspace.getLeaf(false);
 			await leaf.openFile(targetFile);
@@ -831,21 +601,20 @@ export class APITranscriptionModal extends Modal {
 				file: targetFile,
 				transcription,
 				audioFile: this.audioFile,
-				modelUsed: modelUsed || this.settings.model,
+				modelUsed: modelUsed || settings.model,
 				timestamp: localTimestamp,
 				length: transcription.length
 			});
 
 			const translationMeta = createTranslationMetadata(
 				transcription,
-				this.settings.language || 'auto',
-				modelUsed || this.settings.model
+				settings.language || 'auto'
 			);
 			this.app.workspace.trigger('transcription:ready-for-translation', {
 				file: targetFile,
 				textLength: transcription.length,
 				estimatedTokens: translationMeta.estimatedTokens,
-				language: this.settings.language || 'auto',
+				language: settings.language || 'auto',
 				recommendedChunkSize: translationMeta.needsChunking ? translationMeta.optimalChunkSize : null,
 				needsChunking: translationMeta.needsChunking,
 				chunkCount: translationMeta.recommendedChunkCount,
@@ -858,71 +627,13 @@ export class APITranscriptionModal extends Modal {
 			});
 		}
 
-		// Update to 100% after file save is complete
-		if (this.progressCalculator) {
-			if (!this.processInBackground) {
-				// Modal mode: update UI
-				this.updateProgress(this.progressCalculator.completionProgress());
-			} else if (this.progressTracker) {
-				// Background mode: update progress tracker
-				const currentTask = this.progressTracker.getCurrentTask();
-				if (currentTask) {
-					this.progressTracker.updateProgress(currentTask.id, currentTask.completedChunks, t('modal.transcription.completed'), 100);
-				}
-			}
-		}
-
-		// Mark task as complete in progress tracker (for modal only, not background)
-		if (this.progressTracker && !this.processInBackground) {
-			const currentTask = this.progressTracker.getCurrentTask();
-			if (currentTask) {
-				if (isPartialResult) {
-					// Mark as partial
-					this.progressTracker.updateTaskStatus(currentTask.id, 'partial');
-				} else {
-					// Mark as complete
-					this.progressTracker.completeTask(currentTask.id, transcription);
-				}
-			}
-		}
-	}
-
-	private delay(ms: number, signal: AbortSignal): Promise<void> {
-		if (signal.aborted) {
-			return Promise.reject(new DOMException('Transcription operation was cancelled', 'AbortError'));
-		}
-
-		return new Promise((resolve, reject) => {
-			const timerWindow = this.getTimerWindow();
-			const timerId = timerWindow.setTimeout(() => {
-				signal.removeEventListener('abort', abortHandler);
-				resolve();
-			}, ms);
-			const abortHandler = () => {
-				timerWindow.clearTimeout(timerId);
-				signal.removeEventListener('abort', abortHandler);
-				reject(new DOMException('Transcription operation was cancelled', 'AbortError'));
-			};
-			signal.addEventListener('abort', abortHandler, { once: true });
-		});
+		return { text: transcription, details };
 	}
 
 	private throwIfOperationAborted(signal: AbortSignal): void {
 		if (signal.aborted) {
 			throw new DOMException('Transcription operation was cancelled', 'AbortError');
 		}
-	}
-
-	private getTimerWindow(): Window {
-		return this.modalEl.ownerDocument.defaultView ?? activeWindow;
-	}
-
-	private updateStatus(_status: string) {
-		// Status display removed from modal
-	}
-
-	private updateProgress(_percentage: number) {
-		// Progress bar removed from modal
 	}
 
 	private async ensureFolderPath(folderPath: string): Promise<void> {
@@ -943,11 +654,11 @@ export class APITranscriptionModal extends Modal {
 		this.logger.trace('Created folder', { path: normalizedPath });
 	}
 
-	private getNormalizedOutputFolder(): string {
-		const normalized = this.settings.transcriptionOutputFolder
-			? PathUtils.normalizeVaultRelativePath(this.settings.transcriptionOutputFolder)
+	private getNormalizedOutputFolder(settings = this.settings): string {
+		const normalized = settings.transcriptionOutputFolder
+			? PathUtils.normalizeVaultRelativePath(settings.transcriptionOutputFolder)
 			: '';
-		this.settings.transcriptionOutputFolder = normalized;
+		settings.transcriptionOutputFolder = normalized;
 		return normalized;
 	}
 
@@ -1032,6 +743,9 @@ export class APITranscriptionModal extends Modal {
 				.setValue(this.settings.postProcessingEnabled)
 				.onChange(async (value) => {
 					this.settings.postProcessingEnabled = value;
+					if (!value) {
+						this.metaInfo = null;
+					}
 					this.transcriber.updateSettings(this.settings);
 					if (this.saveSettings) {
 						await this.saveSettings();
@@ -1113,25 +827,25 @@ export class APITranscriptionModal extends Modal {
 		}
 	}
 
-	private getContextualCorrectionsForPostProcessing(): ContextualCorrection[] {
-		if (!this.settings.dictionaryCorrectionEnabled || !this.settings.postProcessingEnabled) {
+	private getContextualCorrectionsForPostProcessing(settings = this.settings): ContextualCorrection[] {
+		if (!settings.dictionaryCorrectionEnabled || !settings.postProcessingEnabled) {
 			return [];
 		}
 
 		let languages: ('ja' | 'en' | 'zh' | 'ko')[] = [];
-		if (this.settings.language === 'auto') {
+		if (settings.language === 'auto') {
 			languages = ['ja', 'en', 'zh', 'ko'];
 		} else if (
-			this.settings.language === 'ja' ||
-			this.settings.language === 'en' ||
-			this.settings.language === 'zh' ||
-			this.settings.language === 'ko'
+			settings.language === 'ja' ||
+			settings.language === 'en' ||
+			settings.language === 'zh' ||
+			settings.language === 'ko'
 		) {
-			languages = [this.settings.language];
+			languages = [settings.language];
 		}
 
 		return languages.flatMap(language => (
-			this.settings.userDictionaries[language].contextualCorrections ?? []
+			settings.userDictionaries[language].contextualCorrections ?? []
 		)).map(entry => ({
 			...entry,
 			from: [...entry.from],
@@ -1139,44 +853,14 @@ export class APITranscriptionModal extends Modal {
 		}));
 	}
 
-		private createRelatedInfoButton(container: HTMLElement): void {
-			// Create button with correct initial text based on whether meta info exists
-			const buttonText = this.metaInfo?.rawContent
-				? t('modal.transcription.metaInfoButtonFilled')
-				: t('modal.transcription.metaInfoButton');
-
-		this.metaInfoBtn = container.createEl('button', {
-			text: buttonText,
-			cls: 'mod-info'
-		});
-
-			// Add has-info class if meta info exists
-			if (this.metaInfo?.rawContent) {
-				this.metaInfoBtn.addClass('has-info');
-			}
-
-		// Set visibility based on post-processing setting
-		if (!this.settings.postProcessingEnabled) {
-			this.metaInfoBtn.classList.add('ait-hidden');
-		}
-
+	private createRelatedInfoButton(container: HTMLElement): void {
+		this.metaInfoBtn = container.createEl('button', { cls: 'mod-info' });
+		this.updateRelatedInfoButton();
 		this.metaInfoBtn.addEventListener('click', () => {
-			// Open post-processing modal for meta info input
-			const modal = new PostProcessingModal(
-				this.app,
-				'', // No transcription yet
-				this.settings,
-				(metaInfo) => {
-					if (metaInfo) {
-						this.metaInfo = metaInfo;
-						// Update button text and appearance
-						if (this.metaInfoBtn) {
-							this.metaInfoBtn.setText(t('modal.transcription.metaInfoButtonFilled'));
-							this.metaInfoBtn.addClass('has-info');
-						}
-					}
-				}
-			);
+			const modal = new PostProcessingModal(this.app, '', this.settings, (metaInfo) => {
+				this.metaInfo = metaInfo;
+				this.updateRelatedInfoButton();
+			}, this.metaInfo?.rawContent);
 			modal.open();
 		});
 	}
@@ -1185,13 +869,18 @@ export class APITranscriptionModal extends Modal {
 		if (!this.metaInfoBtn) {
 			return;
 		}
-
-		// Show/hide based on post-processing setting
-		if (this.settings.postProcessingEnabled) {
-			this.metaInfoBtn.classList.remove('ait-hidden');
-		} else {
-			this.metaInfoBtn.classList.add('ait-hidden');
+		this.metaInfoBtn.classList.toggle('ait-hidden', !this.settings.postProcessingEnabled);
+		const timestamps = getTranscriptionModelProfile(this.settings.model).capabilities.timestamps;
+		this.metaInfoBtn.disabled = timestamps;
+		if (timestamps) {
+			this.metaInfo = null;
+			this.metaInfoBtn.setText(t('modal.transcription.timestampsNoEditing'));
+			this.metaInfoBtn.classList.remove('has-info');
+			return;
 		}
+		const enabled = this.metaInfo?.enablePostProcessing === true;
+		this.metaInfoBtn.setText(t(enabled ? 'modal.transcription.metaInfoButtonFilled' : 'modal.transcription.metaInfoButton'));
+		this.metaInfoBtn.classList.toggle('has-info', enabled);
 	}
 
 
@@ -1220,66 +909,66 @@ export class APITranscriptionModal extends Modal {
 			return;
 		}
 
+		const waveformContainer = this.timeRangeEl.createDiv({ cls: 'waveform-container' });
+		const hasMetadata = this.audioDuration > 0;
+		if (hasMetadata) {
+			this.renderTimeFields(headerEl);
+		}
+		if (this.audioFile.stat.size <= CLIENT_MEDIA_BUDGET.maxEncodedBytes
+			&& this.audioDuration <= CLIENT_MEDIA_BUDGET.maxDurationSeconds) {
+			await this.loadWaveform(loadGeneration, waveformContainer);
+		}
+		if (!hasMetadata && this.isTimeRangeLoadCurrent(loadGeneration)) {
+			this.renderTimeFields(headerEl);
+		}
+	}
+
+	private async loadWaveform(loadGeneration: number, waveformContainer: HTMLElement) {
 		try {
 			this.logger.trace('Reading audio file for waveform', { audioFile: this.audioFile.name });
-			const audioBuffer = await this.app.vault.readBinary(this.audioFile);
+			let audioBuffer = await this.app.vault.readBinary(this.audioFile);
 			if (!this.isTimeRangeLoadCurrent(loadGeneration)) {
+				return;
+			}
+			if (audioBuffer.byteLength > CLIENT_MEDIA_BUDGET.maxEncodedBytes) {
+				return;
+			}
+			const extension = this.audioFile.extension.toLowerCase();
+			if (FileTypeUtils.isVideoFile(extension) || extension === 'm4a' || extension === 'ogg') {
+				// Decode the audio track for preview. Retain only the size and format
+				// for estimates; the controller always verifies the file again.
+				const prepared = prepareUploadSource(audioBuffer, extension);
+				if (prepared.audioOnly) {
+					audioBuffer = prepared.data;
+				}
+				this.uploadEstimate = {
+					extension: prepared.extension,
+					audioOnly: prepared.audioOnly,
+					fileSizeBytes: audioBuffer.byteLength
+				};
+				if (this.audioDuration) {
+					void this.displayCostEstimate();
+				}
+			}
+			const wave = extension === 'wav' ? pcmWaveInfo(audioBuffer) : undefined;
+			if (wave?.bits === 16) {
+				// Read the first PCM channel directly, without allocating a second decoded recording.
+				const view = new DataView(audioBuffer);
+				const stride = Math.ceil(wave.frames / 1_000_000);
+				const samples = new Float32Array(Math.ceil(wave.frames / stride));
+				for (let i = 0; i < samples.length; i++) {
+					samples[i] = view.getInt16(wave.dataOffset + i * stride * wave.channels * 2, true) / 32768;
+				}
+				this.attachWaveform(waveformContainer, samples, wave.duration);
 				return;
 			}
 			const modalAudioContext = new AudioContext({ sampleRate: WAVEFORM_PREVIEW_SAMPLE_RATE });
 			this.modalAudioContext = modalAudioContext;
 			try {
 				const decodedAudio = await modalAudioContext.decodeAudioData(audioBuffer);
-				if (!this.isTimeRangeLoadCurrent(loadGeneration)) {
-					return;
+				if (this.isTimeRangeLoadCurrent(loadGeneration)) {
+					this.attachWaveform(waveformContainer, decodedAudio.getChannelData(0), decodedAudio.duration);
 				}
-				if (!this.audioDuration) {
-					this.audioDuration = decodedAudio.duration;
-				}
-
-				// Add waveform selector
-				const waveformContainer = this.timeRangeEl.createDiv({
-					cls: 'waveform-container'
-				});
-
-				// Calculate appropriate width based on modal container
-				const modalWidth = this.contentEl.offsetWidth || 600;
-				const waveformWidth = Math.min(modalWidth - 40, 560); // Leave some padding
-
-				this.waveformSelector = new AudioWaveformSelector(waveformContainer, waveformWidth, 100);
-				this.waveformSelector.loadAudio(decodedAudio);
-
-				// Set up range change callback
-				this.waveformSelector.setOnRangeChange((start, end) => {
-					// Update individual time fields
-					const startHours = Math.floor(start / 3600);
-					const startMins = Math.floor((start % 3600) / 60);
-					const startSecs = Math.floor(start % 60);
-
-					const endHours = Math.floor(end / 3600);
-					const endMins = Math.floor((end % 3600) / 60);
-					const endSecs = Math.floor(end % 60);
-
-					this.startHourInput.value = startHours.toString();
-					this.startMinInput.value = startMins.toString();
-					this.startSecInput.value = startSecs.toString();
-
-					this.endHourInput.value = endHours.toString();
-					this.endMinInput.value = endMins.toString();
-					this.endSecInput.value = endSecs.toString();
-
-					// Update hidden inputs
-					this.startTimeInput.value = this.formatTime(start);
-					this.endTimeInput.value = this.formatTime(end);
-
-					this.enableTimeRange = true;
-					const checkbox = this.timeRangeEl.querySelector<HTMLInputElement>('.ait-enable-time-range');
-					if (checkbox) {
-						checkbox.checked = true;
-					}
-					this.updateTimeRangeControls();
-					void this.displayCostEstimate();
-				});
 			} finally {
 				try {
 					if (modalAudioContext.state !== 'closed') {
@@ -1299,10 +988,34 @@ export class APITranscriptionModal extends Modal {
 			}
 			this.logger.debug('Waveform preview unavailable', error);
 		}
-		if (!this.isTimeRangeLoadCurrent(loadGeneration)) {
-			return;
-		}
+	}
 
+	private attachWaveform(container: HTMLElement, data: Float32Array, duration: number) {
+		if (!this.audioDuration) {
+			this.audioDuration = duration;
+		}
+		const width = Math.min((this.contentEl.offsetWidth || 600) - 40, 560);
+		this.waveformSelector = new AudioWaveformSelector(container, width, 100);
+		this.waveformSelector.loadSamples(data, this.audioDuration);
+		this.waveformSelector.setTimeRange(this.rangeStart, this.rangeEnd ?? this.audioDuration);
+		this.waveformSelector.setSelectionActive(this.enableTimeRange);
+		this.waveformSelector.setOnRangeChange((start, end) => {
+			this.rangeStart = start;
+			this.rangeEnd = end;
+			this.writeTimeFields(true);
+			this.writeTimeFields(false);
+
+			this.enableTimeRange = true;
+			const checkbox = this.timeRangeEl.querySelector<HTMLInputElement>('.ait-enable-time-range');
+			if (checkbox) {
+				checkbox.checked = true;
+			}
+			this.updateTimeRangeControls();
+			void this.displayCostEstimate();
+		});
+	}
+
+	private renderTimeFields(headerEl: HTMLElement) {
 		headerEl.createEl('p', {
 			text: this.audioDuration > 0
 				? `${t('audioRange.audioDuration')}: ${this.formatTime(this.audioDuration)}`
@@ -1341,11 +1054,6 @@ export class APITranscriptionModal extends Modal {
 		startInputs.createSpan({ text: ':', cls: 'ait-time-separator' });
 		this.startSecInput = this.createTimeInput(startInputs, 'S', 2);
 
-		// Set initial values to 0
-		this.startHourInput.value = '0';
-		this.startMinInput.value = '0';
-		this.startSecInput.value = '0';
-
 		// End time inputs
 		const endContainer = timeContainer.createDiv({ cls: 'ait-time-input-group' });
 		endContainer.createEl('label', { text: t('modal.transcription.endTime') + ':' });
@@ -1357,33 +1065,10 @@ export class APITranscriptionModal extends Modal {
 		endInputs.createSpan({ text: ':', cls: 'ait-time-separator' });
 		this.endSecInput = this.createTimeInput(endInputs, 'S', 2);
 
-		// Set default end time if duration is known
-		if (this.audioDuration) {
-			const hours = Math.floor(this.audioDuration / 3600);
-			const mins = Math.floor((this.audioDuration % 3600) / 60);
-			const secs = Math.floor(this.audioDuration % 60);
-
-			this.endHourInput.value = hours.toString();
-			this.endMinInput.value = mins.toString();
-			this.endSecInput.value = secs.toString();
-		}
-
-		// Hidden inputs for compatibility with existing code
-		this.startTimeInput = timeContainer.createEl('input', {
-			type: 'hidden',
-			cls: 'ait-time-input-hidden'
-		});
-		this.endTimeInput = timeContainer.createEl('input', {
-			type: 'hidden',
-			cls: 'ait-time-input-hidden'
-		});
-		this.startTimeInput.value = this.formatTimeFromComponents(0, 0, 0);
-		this.endTimeInput.value = this.formatTimeFromComponents(
-			parseInt(this.endHourInput.value) || 0,
-			parseInt(this.endMinInput.value) || 0,
-			parseInt(this.endSecInput.value) || 0
-		);
-
+		this.rangeStart = 0;
+		this.rangeEnd = this.audioDuration > 0 ? this.audioDuration : undefined;
+		this.writeTimeFields(true);
+		this.writeTimeFields(false);
 		this.updateTimeRangeControls();
 	}
 
@@ -1409,8 +1094,7 @@ export class APITranscriptionModal extends Modal {
 			value = value.replace(/[^0-9]/g, '');
 			target.value = value;
 
-			// Update hidden inputs and waveform
-			this.updateTimeFromFields();
+			this.updateTimeFromFields(target);
 
 			// Automatically enable time range when user edits fields
 			if (!this.enableTimeRange) {
@@ -1445,12 +1129,20 @@ export class APITranscriptionModal extends Modal {
 					this.transcribeBtn?.buttonEl.focus();
 				}
 			} else if (e.key === 'Tab' && e.shiftKey) {
-				e.preventDefault();
 				const prevInput = this.getPrevTimeInput(e.target as HTMLInputElement);
 				if (prevInput) {
+					e.preventDefault();
 					prevInput.focus();
 					prevInput.select();
 				}
+			}
+		});
+
+		// Show carried values such as 75 seconds as 1:15 once editing leaves the group
+		input.addEventListener('blur', (e) => {
+			const isStart = this.getTimeFields(true).includes(input);
+			if (!this.getTimeFields(isStart).some(field => field === e.relatedTarget)) {
+				this.writeTimeFields(isStart);
 			}
 		});
 
@@ -1486,37 +1178,42 @@ export class APITranscriptionModal extends Modal {
 			return null;
 		}
 
-	private updateTimeFromFields() {
-		// Update start time
-		const startHours = parseInt(this.startHourInput.value) || 0;
-		const startMins = parseInt(this.startMinInput.value) || 0;
-		const startSecs = parseInt(this.startSecInput.value) || 0;
-		this.startTimeInput.value = this.formatTimeFromComponents(startHours, startMins, startSecs);
-
-		// Update end time
-		const endHours = parseInt(this.endHourInput.value) || 0;
-		const endMins = parseInt(this.endMinInput.value) || 0;
-		const endSecs = parseInt(this.endSecInput.value) || 0;
-		this.endTimeInput.value = this.formatTimeFromComponents(endHours, endMins, endSecs);
-
-		// Update cost estimate and waveform
-		void this.displayCostEstimate();
-		if (this.waveformSelector) {
-			const start = this.parseTimeString(this.startTimeInput.value);
-			const end = this.parseTimeString(this.endTimeInput.value);
-			this.waveformSelector.setTimeRange(start, end);
-		}
+	private getTimeFields(isStart: boolean): HTMLInputElement[] {
+		return isStart
+			? [this.startHourInput, this.startMinInput, this.startSecInput]
+			: [this.endHourInput, this.endMinInput, this.endSecInput];
 	}
 
-	private formatTimeFromComponents(hours: number, minutes: number, seconds: number): string {
-		if (hours > 0) {
-			return `${hours}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+	/** Show the stored time without parsing it back, so an unedited end keeps its fraction. */
+	private writeTimeFields(isStart: boolean): void {
+		const time = isStart ? this.rangeStart : this.rangeEnd;
+		const values = time === undefined
+			? []
+			: [Math.floor(time / 3600), Math.floor((time % 3600) / 60), Math.floor(time % 60)];
+		this.getTimeFields(isStart).forEach((input, index) => {
+			input.value = values[index]?.toString() ?? '';
+		});
+	}
+
+	private updateTimeFromFields(edited: HTMLInputElement): void {
+		const isStart = this.getTimeFields(true).includes(edited);
+		const fields = this.getTimeFields(isStart);
+		const [hours, minutes, seconds] = fields.map(input => Number(input.value) || 0);
+		const value = (hours ?? 0) * 3600 + (minutes ?? 0) * 60 + (seconds ?? 0);
+		if (isStart) {
+			this.rangeStart = value;
+		} else if (fields.every(input => input.value === '')) {
+			// A blank end means the end of the media.
+			this.rangeEnd = this.audioDuration > 0 ? this.audioDuration : undefined;
 		} else {
-			return `${minutes}:${seconds.toString().padStart(2, '0')}`;
+			this.rangeEnd = value;
 		}
+		void this.displayCostEstimate();
+		this.waveformSelector?.setTimeRange(this.rangeStart, this.rangeEnd ?? this.audioDuration);
 	}
 
 	private updateTimeRangeControls() {
+		this.waveformSelector?.setSelectionActive(this.enableTimeRange);
 		const timeInputs = this.timeRangeEl.querySelectorAll('.ait-time-field');
 		timeInputs.forEach(input => {
 			(input as HTMLInputElement).disabled = !this.enableTimeRange;
@@ -1528,64 +1225,6 @@ export class APITranscriptionModal extends Modal {
 				(input as HTMLElement).classList.add('ait-opacity-50');
 			}
 		});
-	}
-
-	private parseTimeString(timeStr: string): number {
-		if (!timeStr || timeStr.trim() === '') {
-			return 0;
-		}
-
-		// Clean input - handle full-width and various formats
-		timeStr = timeStr
-			.replace(/[０-９]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xFEE0)) // Full-width to half-width
-			.replace(/：/g, ':') // Full-width colon
-			.replace(/[.．、。]/g, ':') // Other separators
-			.replace(/\s+/g, '') // Remove spaces
-			.trim();
-
-		// Handle decimal notation (e.g., "3.5" = 3 minutes 30 seconds)
-		if (!timeStr.includes(':') && timeStr.includes('.')) {
-			const decimal = parseFloat(timeStr);
-			if (!isNaN(decimal)) {
-				const minutes = Math.floor(decimal);
-				const seconds = Math.round((decimal - minutes) * 60);
-				return minutes * 60 + seconds;
-			}
-		}
-
-		// Handle colon-separated format
-		const parts = timeStr.split(':').filter(p => p.length > 0);
-		const [part0, part1, part2] = parts;
-
-		if (parts.length === 1) {
-			// Single number - intelligent parsing
-			const num = parseFloat(part0 ?? '0') || 0;
-			if (num >= 100) {
-				// Treat large numbers as MMSS format
-				// e.g., 130 = 1:30, 1045 = 10:45
-				const str = Math.floor(num).toString();
-				if (str.length >= 3) {
-					const mins = parseInt(str.slice(0, -2));
-					const secs = parseInt(str.slice(-2));
-					return mins * 60 + Math.min(secs, 59); // Cap seconds at 59
-				}
-			}
-			// Otherwise treat as seconds
-			return num;
-		} else if (parts.length === 2) {
-			// Minutes:seconds
-			const minutes = parseInt(part0 ?? '0') || 0;
-			const seconds = Math.min(parseFloat(part1 ?? '0') || 0, 59); // Cap at 59
-			return minutes * 60 + seconds;
-		} else if (parts.length === 3) {
-			// Hours:minutes:seconds
-			const hours = parseInt(part0 ?? '0') || 0;
-			const minutes = Math.min(parseInt(part1 ?? '0') || 0, 59); // Cap at 59
-			const seconds = Math.min(parseFloat(part2 ?? '0') || 0, 59); // Cap at 59
-			return hours * 3600 + minutes * 60 + seconds;
-		}
-
-		return 0;
 	}
 
 	private formatTime(seconds: number): string {
@@ -1685,14 +1324,8 @@ export class APITranscriptionModal extends Modal {
 		const { contentEl } = this;
 		contentEl.empty();
 
-		// Clean up animation
-		this.loadingAnimation.destroy();
-		this.parentComponent.removeChild(this.loadingAnimation);
-
-		// Unregister progress listener
-		if (this.progressListenerUnsubscribe) {
-			this.progressListenerUnsubscribe();
-			this.progressListenerUnsubscribe = null;
+		if (this.isTranscribing && !this.processInBackground) {
+			void this.transcriber.cancelTranscription();
 		}
 
 		// Clean up waveform selector

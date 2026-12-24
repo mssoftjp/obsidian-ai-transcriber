@@ -27,24 +27,9 @@ export interface WhisperTranscriptionParams {
 	prompt?: string;
 }
 
-export interface WhisperTranslationParams {
-	/** Model to use (only whisper-1 available) */
-	model: 'whisper-1';
-
-	/** The audio file to translate */
-	file: File | Blob;
-
-	/** Response format */
-	response_format?: 'json' | 'text' | 'srt' | 'verbose_json' | 'vtt';
-
-	/** Sampling temperature (0.0-1.0) */
-	temperature?: number;
-}
-
 export interface WhisperConfig {
 	endpoint: {
 		transcriptions: string;
-		translations: string;
 	};
 
 	limitations: {
@@ -66,8 +51,7 @@ export interface WhisperConfig {
 
 export const WHISPER_CONFIG: WhisperConfig = {
 	endpoint: {
-		transcriptions: 'https://api.openai.com/v1/audio/transcriptions',
-		translations: 'https://api.openai.com/v1/audio/translations'
+		transcriptions: 'https://api.openai.com/v1/audio/transcriptions'
 	},
 
 	limitations: {

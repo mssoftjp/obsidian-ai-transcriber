@@ -36,9 +36,6 @@ export class StatusBarManager {
 			this.updateDisplay(task);
 		});
 
-		// Set initial state
-		this.updateDisplay(null);
-
 		// Add click handler
 		this.statusBarItem.addEventListener('click', (_evt) => {
 			if (this.clickHandler) {
@@ -95,6 +92,7 @@ export class StatusBarManager {
 
 		// Clear previous content
 		statusBarItem.empty();
+		statusBarItem.removeClass('is-processing', 'is-error', 'is-completed', 'is-partial');
 
 		if (!task) {
 			// Idle state - hide the status bar
@@ -104,13 +102,13 @@ export class StatusBarManager {
 			statusBarItem.removeClass('ait-hidden');
 
 			// Active task state
-				switch (task.status) {
-				case 'idle':
-					this.setIdleState(statusBarItem);
-					break;
-				case 'processing':
-					this.setProcessingState(statusBarItem, task);
-					break;
+			switch (task.status) {
+			case 'idle':
+				this.setIdleState(statusBarItem);
+				break;
+			case 'processing':
+				this.setProcessingState(statusBarItem, task);
+				break;
 			case 'completed':
 				this.setCompletedState(statusBarItem, task);
 				break;
@@ -133,54 +131,38 @@ export class StatusBarManager {
 		// Hide status bar when idle
 		statusBarItem.addClass('ait-hidden');
 		statusBarItem.setAttribute('aria-label', t('ribbon.tooltip'));
-		statusBarItem.removeClass('is-processing', 'is-error', 'is-completed');
 	}
 
 	private setProcessingState(statusBarItem: HTMLElement, task: TranscriptionTask): void {
-		const percentage = this.progressTracker.getProgressPercentage();
+		const progress = this.progressTracker.getProgressText(this.loadingAnimation.getLoadingDots());
 		const elapsed = this.progressTracker.getElapsedTime();
-
 		const text = statusBarItem.createSpan({ cls: 'ai-transcriber-status-text' });
-		// Use specific "文字起こし中" instead of generic "処理中"
-		text.setText(`${t('statusBar.processing')}${this.loadingAnimation.getLoadingDots()}: ${percentage}% - ${elapsed}`);
-
-		const fileName = task.inputFileName || '';
-		statusBarItem.setAttribute('aria-label', `${t('statusBar.processing')} ${fileName}: ${percentage}%`);
+		text.setText(`${progress} - ${elapsed}`);
+		statusBarItem.setAttribute('aria-label', `${task.inputFileName}: ${this.progressTracker.getProgressText()} - ${elapsed}`);
 		statusBarItem.addClass('is-processing');
-		statusBarItem.removeClass('is-error', 'is-completed');
-
-		// Start animation if not already running
-		if (!this.loadingAnimation.isRunning()) {
-			this.loadingAnimation.start(() => {
-				// Animation callback is handled by the interval update
-			}, 1000);
-		}
 	}
 
 	private setCompletedState(statusBarItem: HTMLElement, task: TranscriptionTask): void {
 		// Stop animation when completed
 		this.loadingAnimation.stop();
 		const text = statusBarItem.createSpan({ cls: 'ai-transcriber-status-text' });
-		const charCount = task.result ? task.result.length : 0;
-		text.setText(`${t('statusBar.completed')}: ${charCount.toLocaleString(getLanguage())}`);
+		const charCount = task.characterCount ?? task.result?.length ?? 0;
+		text.setText(`${this.progressTracker.getProgressText()}: ${charCount.toLocaleString(getLanguage())}`);
 
 		const fileName = task.inputFileName || '';
 		statusBarItem.setAttribute('aria-label', `${t('statusBar.completed')}: ${fileName}`);
 		statusBarItem.addClass('is-completed');
-		statusBarItem.removeClass('is-processing', 'is-error');
 	}
 
 	private setPartialState(statusBarItem: HTMLElement, task: TranscriptionTask): void {
 		// Stop animation when partial
 		this.loadingAnimation.stop();
 		const text = statusBarItem.createSpan({ cls: 'ai-transcriber-status-text' });
-		const percentage = Math.round((task.completedChunks / task.totalChunks) * 100);
-		text.setText(`${t('modal.transcription.partialResult')}: ${percentage}%`);
+		text.setText(t('modal.transcription.partialResult'));
 
 		const fileName = task.inputFileName || '';
 		statusBarItem.setAttribute('aria-label', `${t('modal.transcription.partialResult')}: ${fileName}`);
 		statusBarItem.addClass('is-partial');
-		statusBarItem.removeClass('is-processing', 'is-completed');
 	}
 
 	private setErrorState(statusBarItem: HTMLElement, task: TranscriptionTask): void {
@@ -192,7 +174,6 @@ export class StatusBarManager {
 
 		statusBarItem.setAttribute('aria-label', `${t('statusBar.failed')}: ${task.error || t('errors.general')}`);
 		statusBarItem.addClass('is-error');
-		statusBarItem.removeClass('is-processing', 'is-completed');
 	}
 
 	private setCancelledState(statusBarItem: HTMLElement, task: TranscriptionTask): void {
@@ -203,7 +184,6 @@ export class StatusBarManager {
 		text.setText(`${t('statusBar.cancelled')}: ${fileName}`);
 
 		statusBarItem.setAttribute('aria-label', `${t('statusBar.cancelled')}: ${fileName}`);
-		statusBarItem.removeClass('is-processing', 'is-completed', 'is-error');
 	}
 
 	private getTimerWindow(): Window {

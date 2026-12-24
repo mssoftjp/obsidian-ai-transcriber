@@ -34,8 +34,7 @@ export class WhisperCleaningPipeline extends StandardCleaningPipeline {
 				// 2. Compress repeated tail blocks (timestamps-aware)
 				new TimestampsTailRepeatCleaner({
 					enabled: strategy.tailRepeat?.enabled ?? true,
-					minRepeatCount: strategy.tailRepeat?.minRepeatCount ?? 3,
-					similarityThreshold: strategy.tailRepeat?.similarityThreshold ?? 0.9
+					minRepeatCount: strategy.tailRepeat?.minRepeatCount ?? 3
 				}),
 
 				// 3. Compress repeated tail blocks (endless loops)

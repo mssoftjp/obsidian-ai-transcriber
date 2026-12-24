@@ -1,6 +1,5 @@
 /**
  * 統一的な進捗計算を行うクラス
- * 10%刻みのシンプルな進捗管理を提供
  */
 export class SimpleProgressCalculator {
 	private enablePostProcessing: boolean;
@@ -15,7 +14,7 @@ export class SimpleProgressCalculator {
 	 * 総チャンク数を更新
 	 */
 	updateTotalChunks(totalChunks: number): void {
-		this.totalChunks = Math.max(1, totalChunks);
+		this.totalChunks = Number.isSafeInteger(totalChunks) && totalChunks > 0 ? totalChunks : 1;
 	}
 
 	/**
@@ -31,10 +30,9 @@ export class SimpleProgressCalculator {
 	transcriptionProgress(completedChunks: number): number {
 		const endPercent = this.enablePostProcessing ? 70 : 90;
 		const range = endPercent - 10;
-		const ratio = Math.min(completedChunks / this.totalChunks, 1);
-		const rawProgress = 10 + (range * ratio);
-		// 10%刻みに丸める
-		return Math.round(rawProgress / 10) * 10;
+		const completed = Number.isFinite(completedChunks) ? Math.max(0, Math.floor(completedChunks)) : 0;
+		// Reserve the stage boundary for the last reported chunk.
+		return 10 + Math.floor(range * Math.min(completed, this.totalChunks) / this.totalChunks);
 	}
 
 	/**

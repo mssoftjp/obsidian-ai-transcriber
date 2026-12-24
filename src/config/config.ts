@@ -7,7 +7,6 @@
  * - openai/                   → OpenAI API configurations (modular)
  *   - WhisperConfig.ts        → Whisper API configuration
  *   - GPT4oTranscribeConfig.ts → OpenAI file-transcription request configuration
- *   - RealtimeApiConfig.ts    → Separate Realtime WebSocket configuration
  *   - index.ts                → OpenAI config index
  * - ModelProcessingConfig.ts  → Shared audio-processing presets
  * - ModelCleaningConfig.ts    → Shared transcript-cleaning presets

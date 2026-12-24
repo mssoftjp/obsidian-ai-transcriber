@@ -58,6 +58,29 @@ describe('APITranscriber job ownership', () => {
 		expect(estimate.cost).toBe(0.0045);
 	});
 
+	it('includes only local upload overlaps and distinguishes metadata from an explicit end', async () => {
+		const transcriber = new APITranscriber(new App(), structuredClone(DEFAULT_API_SETTINGS));
+		const file = createFile('long');
+		file.stat.size = 12 * 1024 * 1024;
+		const direct = await transcriber.estimateCost(file, undefined, undefined, 1320);
+		expect(direct.details).toMatchObject({ minutes: 22, uploadMinutes: 22 });
+		expect(direct.cost).toBe(0.10);
+		const video = createFile('long-video');
+		video.extension = 'mp4';
+		video.stat.size = 80_000_000;
+		const audio = { extension: 'm4a', fileSizeBytes: 12_000_000, audioOnly: true };
+		expect((await transcriber.estimateCost(video, undefined, undefined, 1320, audio)).details)
+			.toMatchObject({ uploadMinutes: 22 });
+		expect((await transcriber.estimateCost(video, 1, 1320, undefined, audio)).details)
+			.toMatchObject({ uploadMinutes: (1319 + 120) / 60 });
+		const selected = await transcriber.estimateCost(file, 0, 1320);
+		expect(selected.details).toMatchObject({ minutes: 22, uploadMinutes: 24 });
+		expect(selected.cost).toBe(0.11);
+		file.stat.size = 42 * 1024 * 1024;
+		expect((await transcriber.estimateCost(file, undefined, undefined, 1320)).cost).toBe(0.11);
+		expect((await transcriber.estimateCost(file, 0, 570)).details).toMatchObject({ uploadMinutes: 9.5 });
+	});
+
 	it('estimates cost from file metadata without reading the audio body', async () => {
 		const app = new App();
 		const readBinary = jest.fn().mockRejectedValue(new Error('audio body should not be read'));
@@ -91,6 +114,7 @@ describe('APITranscriber job ownership', () => {
 		const app = new App();
 		const transcriber = new APITranscriber(app, structuredClone(DEFAULT_API_SETTINGS));
 		const controller = {
+			updateSettings: jest.fn(),
 			transcribe: jest.fn()
 				.mockReturnValueOnce(controllerResult.promise)
 				.mockResolvedValueOnce('second result')
@@ -113,6 +137,7 @@ describe('APITranscriber job ownership', () => {
 		const app = new App();
 		const transcriber = new APITranscriber(app, structuredClone(DEFAULT_API_SETTINGS));
 		const controller = {
+			updateSettings: jest.fn(),
 			transcribe: jest.fn()
 				.mockReturnValueOnce(firstResult.promise)
 				.mockResolvedValueOnce('next result')
@@ -136,6 +161,7 @@ describe('APITranscriber job ownership', () => {
 		const app = new App();
 		const transcriber = new APITranscriber(app, structuredClone(DEFAULT_API_SETTINGS));
 		const controller = {
+			updateSettings: jest.fn(),
 			transcribe: jest.fn().mockResolvedValue('primary result')
 		};
 		(transcriber as unknown as { controller: typeof controller }).controller = controller;
@@ -170,6 +196,7 @@ describe('APITranscriber job ownership', () => {
 		const app = new App();
 		const transcriber = new APITranscriber(app, structuredClone(DEFAULT_API_SETTINGS));
 		const controller = {
+			updateSettings: jest.fn(),
 			transcribe: jest.fn().mockResolvedValue('primary result')
 		};
 		(transcriber as unknown as { controller: typeof controller }).controller = controller;
@@ -186,6 +213,17 @@ describe('APITranscriber job ownership', () => {
 		expect(transcriber.isTranscribing()).toBe(false);
 	});
 
+	it('records only successful chunks for partial results', async () => {
+		const tracker = { startTask: jest.fn(() => 'partial'), partialCompleteTask: jest.fn() };
+		const transcriber = new APITranscriber(new App(), structuredClone(DEFAULT_API_SETTINGS), tracker as unknown as ProgressTracker);
+		Object.assign(transcriber, { controller: {
+			updateSettings: jest.fn(),
+			transcribe: jest.fn().mockResolvedValue({ text: 'result', partial: true, successfulChunks: 2 })
+		} });
+		await transcriber.transcribe(createFile('partial'));
+		expect(tracker.partialCompleteTask).toHaveBeenCalledWith('partial', 'result', 2);
+	});
+
 	it('releases job ownership when progress task setup fails', async () => {
 		const displayError = jest.spyOn(ErrorHandler, 'displayError');
 		const app = new App();
@@ -194,7 +232,8 @@ describe('APITranscriber job ownership', () => {
 				.mockImplementationOnce(() => {
 					throw new Error('progress setup failed');
 				})
-				.mockReturnValueOnce('task-2')
+				.mockReturnValueOnce('task-2'),
+			completeTask: jest.fn()
 		} as unknown as ProgressTracker;
 		const transcriber = new APITranscriber(
 			app,
@@ -202,6 +241,7 @@ describe('APITranscriber job ownership', () => {
 			progressTracker
 		);
 		const controller = {
+			updateSettings: jest.fn(),
 			transcribe: jest.fn().mockResolvedValue('second result')
 		};
 		(transcriber as unknown as { controller: typeof controller }).controller = controller;

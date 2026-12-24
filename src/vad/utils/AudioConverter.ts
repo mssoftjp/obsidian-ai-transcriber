@@ -23,6 +23,7 @@ export interface DecodedAudioData {
  */
 export class AudioConverter {
 	private audioContext: AudioContext | null = null;
+	private contextSampleRate: number | undefined;
 
 	constructor() {
 		// AudioContextは必要時に初期化
@@ -44,8 +45,8 @@ export class AudioConverter {
 					return await this.decodeWma(audioBuffer, options);
 				}
 				// AudioContextを初期化（遅延初期化）
-				const audioContext = this.audioContext ?? new AudioContext();
-				this.audioContext = audioContext;
+				const audioContext = await this.getAudioContext(options.targetSampleRate);
+				throwIfAborted(signal);
 
 				// AudioBufferにデコード
 				const decodedAudio = await audioContext.decodeAudioData(
@@ -92,6 +93,19 @@ export class AudioConverter {
 				error
 			);
 		}
+	}
+
+	/** Let the browser resample while decoding; it filters aliasing that linear resampling keeps. */
+	private async getAudioContext(targetSampleRate?: number): Promise<AudioContext> {
+		if (this.audioContext && this.contextSampleRate === targetSampleRate) {
+			return this.audioContext;
+		}
+		await this.cleanup();
+		this.audioContext = targetSampleRate === undefined
+			? new AudioContext()
+			: new AudioContext({ sampleRate: targetSampleRate });
+		this.contextSampleRate = targetSampleRate;
+		return this.audioContext;
 	}
 
 	private async decodeWma(

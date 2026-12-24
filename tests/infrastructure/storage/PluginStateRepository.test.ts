@@ -37,9 +37,6 @@ function createTask(): TranscriptionTask {
 describe('PluginStateRepository', () => {
 	it.each([
 		'gpt-transcribe',
-		'gpt-4o-transcribe',
-		'gpt-4o-mini-transcribe',
-		'whisper-1',
 		'whisper-1-ts'
 	] as const)('preserves the valid saved model %s', async (model) => {
 		const seedPlugin = createPlugin(null);
@@ -53,6 +50,55 @@ describe('PluginStateRepository', () => {
 
 		expect(repository.getSettings().model).toBe(model);
 		expect(plugin.saveData).not.toHaveBeenCalled();
+	});
+
+	describe.each(['segmented', 'flat'] as const)('legacy model in %s data', (shape) => {
+		it.each([
+			'gpt-4o-transcribe',
+			'gpt-4o-mini-transcribe',
+			'whisper-1'
+		] as const)('migrates %s without losing other data', async (model) => {
+			const { userDictionaries: _dictionaries, ...core } = structuredClone(DEFAULT_API_SETTINGS);
+			const settings = {
+				...core,
+				model,
+				openaiApiKey: 'synthetic-key',
+				language: 'ko',
+				outputFormat: 'quote',
+				vadMode: 'local' as const,
+				postProcessingEnabled: !core.postProcessingEnabled,
+				postProcessingModel: 'synthetic-post-model',
+				dictionaryCorrectionEnabled: !core.dictionaryCorrectionEnabled,
+				transcriptionOutputFolder: 'Synthetic/Output',
+				debugMode: !core.debugMode
+			};
+			const dictionaries = structuredClone(DEFAULT_API_SETTINGS.userDictionaries);
+			dictionaries.en.definiteCorrections = [{ from: ['exmaple'], to: 'example' }];
+			const raw = shape === 'flat'
+				? { ...settings, userDictionaries: dictionaries }
+				: {
+					meta: { version: 1, format: 'ai-transcriber-state', updatedAt: '2026-01-01T00:00:00.000Z' },
+					settings: { version: 1, data: settings },
+					dictionaries: { version: 1, languages: dictionaries },
+					history: { version: 1, items: [createTask()] }
+				};
+			const plugin = createPlugin(raw);
+			const repository = new PluginStateRepository(plugin);
+
+			await repository.initialize();
+
+			expect(repository.getSettings()).toEqual({ ...settings, model: 'gpt-transcribe' });
+			expect(repository.getDictionaries().en.definiteCorrections)
+				.toEqual(dictionaries.en.definiteCorrections);
+			expect(repository.getHistory()).toEqual(shape === 'flat' ? [] : [createTask()]);
+			expect(plugin.saveData).toHaveBeenCalledTimes(1);
+			const saved: unknown = plugin.saveData.mock.calls[0]?.[0];
+			expect(saved).toMatchObject({ settings: { data: { ...settings, model: 'gpt-transcribe' } } });
+
+			const reloadedPlugin = createPlugin(saved);
+			await new PluginStateRepository(reloadedPlugin).initialize();
+			expect(reloadedPlugin.saveData).not.toHaveBeenCalled();
+		});
 	});
 
 	it('uses GPT Transcribe for new, missing, and unknown model settings', async () => {
@@ -101,6 +147,32 @@ describe('PluginStateRepository', () => {
 		await repository.initialize();
 
 		expect(plugin.saveData).not.toHaveBeenCalled();
+	});
+
+	it('keeps legacy upload savings off without rewriting and restores an explicit opt-in', async () => {
+		const state = await new PluginStateRepository(createPlugin(null)).initialize();
+		expect(state.settings.data.saveUploadData).toBe(false);
+		delete state.settings.data.saveUploadData;
+		const plugin = createPlugin(state);
+		const repository = new PluginStateRepository(plugin);
+		await repository.initialize();
+		expect(repository.getSettings().saveUploadData).toBe(false);
+		expect(plugin.saveData).not.toHaveBeenCalled();
+
+		await repository.saveSettings({ ...DEFAULT_API_SETTINGS, saveUploadData: true });
+		const restored = new PluginStateRepository(createPlugin(plugin.saveData.mock.calls[0][0]));
+		await restored.initialize();
+		expect(restored.getSettings().saveUploadData).toBe(true);
+	});
+
+	it('repairs a string upload preference without opting in', async () => {
+		const state = await new PluginStateRepository(createPlugin(null)).initialize();
+		Object.assign(state.settings.data, { saveUploadData: 'true' });
+		const plugin = createPlugin(state);
+		const repository = new PluginStateRepository(plugin);
+		await repository.initialize();
+		expect(repository.getSettings().saveUploadData).toBe(false);
+		expect(plugin.saveData).toHaveBeenCalledTimes(1);
 	});
 
 	it('normalizes malformed persisted setting types and persists the repair', async () => {

@@ -293,16 +293,16 @@ const COMMON_HALLUCINATION_PATTERNS: HallucinationPatterns = {
 	english: [
 		'/(Thank you\\.?\\s*){5,}/gi',
 		'/(Okay\\.?\\s*){5,}/gi',
-		'/Thanks for watching\\.?/g',
-		'/Please subscribe\\.?/g',
+		'/Thanks for watching\\.?$/g',
+		'/Please subscribe\\.?$/g',
 		'/\\[Music\\]/gi',
 		'/\\[Applause\\]/gi'
 	],
 	chinese: [
 		'/(谢谢。?\\s*){5,}/g',
 		'/(好的。?\\s*){5,}/g',
-		'/感谢收看。?/g',
-		'/请订阅。?/g',
+		'/感谢收看。?$/g',
+		'/请订阅。?$/g',
 		'/\\[音乐\\]/g'
 	],
 	korean: [
@@ -317,8 +317,8 @@ const COMMON_HALLUCINATION_PATTERNS: HallucinationPatterns = {
 		'/(어[。、]?\\s*){20,}/g',
 		'/(그[。、]?\\s*){20,}/g',
 		// Common artifacts
-		'/구독해주세요\\.?/g',
-		'/시청해주셔서 감사합니다\\.?/g',
+		'/구독해주세요\\.?$/g',
+		'/시청해주셔서 감사합니다\\.?$/g',
 		'/\\[음악\\]/g',
 		'/\\[박수\\]/g'
 	]
@@ -427,9 +427,6 @@ const COMMON_CONTAMINATION_PATTERNS: ContaminationPatterns = {
 		'/^이전 문맥:\\s*"[^"]+"\\s*/gm',
 		'/^Previous context:\\s*"[^"]+"\\s*/gm',
 		'/^続き:\\s*"[^"]+"\\s*/gm',
-		'/前回終了箇所[^。！？\\n]*[。！？]?\\s*/g',
-		'/前回の内容[^。！？\\n]*[。！？]?\\s*/g',
-		'/^前回終了箇所(?=\\S)/gm',
 		'/音声を[^。]+文字起こし[^。]+ください。?\\s*続き[:：]\\s*/g',
 		'/続き[:：]\\s*全\\d+日分の平均は/g',
 		'/^(?:指示[:：]?\\s*|以下の音声を?|音声を|この指示文|出力形式)[^\\n]*(?:文字起こし|出力に含めない)[^\\n]*$/gm'
@@ -500,7 +497,7 @@ export const CLEANING_PRESETS: Record<TranscriptionCleaningPreset, ModelCleaning
 			enabled: true,
 			maxTailParagraphs: 12,
 			maxTailSentences: 40,
-			minRepeatCount: 3,
+			minRepeatCount: 4,
 			similarityThreshold: 0.9,
 			maxUnitParagraphs: 4,
 			maxUnitSentences: 6
@@ -630,9 +627,11 @@ export const CLEANING_PRESETS: Record<TranscriptionCleaningPreset, ModelCleaning
 		hallucinationPatterns: COMMON_HALLUCINATION_PATTERNS,
 		repetitionThresholds: {
 			...COMMON_REPETITION_THRESHOLDS,
-			// Full GPT-4o model with ultra-conservative thresholds
+			// Short runs of requests or replies can be intentional speech.
+			mediumLengthRanges: [{ min: 5, max: 30, threshold: 4 }],
+			paragraphRepeat: { headChars: 15, minRepeatCount: 4 },
 			baseThreshold: 20,
-			sentenceRepetition: 3,
+			sentenceRepetition: 4,
 			similarityThreshold: 0.90, // Higher similarity required for removal
 			// Enable enumeration repetition detection for list hallucinations
 			enumerationDetection: {
@@ -659,7 +658,7 @@ export const CLEANING_PRESETS: Record<TranscriptionCleaningPreset, ModelCleaning
 			enabled: true,
 			maxTailParagraphs: 12,
 			maxTailSentences: 40,
-			minRepeatCount: 3,
+			minRepeatCount: 4,
 			similarityThreshold: 0.9,
 			maxUnitParagraphs: 4,
 			maxUnitSentences: 6

@@ -2,6 +2,7 @@ export interface ActiveTranscriptionJob {
 	readonly id: string;
 	readonly abortController: AbortController;
 	taskId: string | null;
+	saving: boolean;
 }
 
 export class TranscriptionBusyError extends Error {

@@ -7,6 +7,8 @@
  * Represents raw audio input from various sources
  */
 export interface AudioInput {
+	/** Standardized PCM already produced by local preprocessing. */
+	processedAudio?: ProcessedAudio;
 	/** Raw audio data as ArrayBuffer */
 	data: ArrayBuffer;
 	/** Original file name */

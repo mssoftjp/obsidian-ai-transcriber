@@ -39,6 +39,10 @@ export interface TranslationKeys {
 			gpt4oHigh: string;
 			gpt4oMiniCost: string;
 		};
+		saveUploadData: {
+			name: string;
+			desc: string;
+		};
 		vadMode: {
 			name: string;
 			desc: string;
@@ -228,6 +232,7 @@ export interface TranslationKeys {
 		vadProcessingError: string;
 		vadUnavailable: string;
 		postProcessingComplete: string;
+		postProcessingSkipped: string;
 		postProcessingFailed: string;
 		languageSet: string;
 		settingsSaved: string;
@@ -288,6 +293,7 @@ export interface TranslationKeys {
 			startTime: string;
 			endTime: string;
 			duration: string;
+			timestampsNoEditing: string;
 			metaInfoButton: string;
 			metaInfoButtonFilled: string;
 			processingOptions: {
@@ -318,6 +324,7 @@ export interface TranslationKeys {
 			chunkFailure: string;
 			chunkFailureSummary: string;
 			costEstimateSummary: string;
+			audioUploadSize: string;
 			manualRecoveryTitle: string;
 			manualRecoveryDescription: string;
 			manualRecoveryTarget: string;
@@ -330,6 +337,7 @@ export interface TranslationKeys {
 			transcriptionPreview: string;
 			relatedInfo: string;
 			metaInfoPlaceholder: string;
+			confirmProcessing: string;
 			metaInfoDescription: string;
 			emptyInputError: string;
 			templateOnlyError: string;
@@ -394,6 +402,8 @@ export interface TranslationKeys {
 			fileAccessDenied: string;
 			fileLoadFailed: string;
 			networkConnectionIssue: string;
+			multipleAudioTracks: string;
+			mediaWorkBudgetExceeded: string;
 			audioProcessFailed: string;
 			fileSizeExceeded: string;
 			diskSpaceLow: string;

@@ -91,6 +91,11 @@ export class WebAudioChunkingService extends ChunkingService {
 			chunkStarts.map(s => s / sampleRate),
 			signal
 		);
+		// Align both sides of long overlaps. Shifting only the start can
+		// leave the preceding upload ending halfway through a word or number.
+		const ends = this.config.optimizeBoundaries && !this.config.boundaryDetector && strategy.overlapDuration >= 10
+			? await this.findSilenceBoundaries(audio, chunkStarts.slice(1).map(start => (start + overlapSamples) / sampleRate), signal)
+			: [];
 		throwIfAborted(signal);
 
 		// Create chunks
@@ -101,9 +106,9 @@ export class WebAudioChunkingService extends ChunkingService {
 			throwIfAborted(signal);
 			const boundary = boundaries[i] ?? 0;
 			const nextBoundary = boundaries[i + 1] ?? boundary;
-			const startSample = Math.floor(boundary * sampleRate);
+			const startSample = Math.round(boundary * sampleRate);
 			const endSample = i < boundaries.length - 1
-				? Math.floor(nextBoundary * sampleRate) + overlapSamples
+				? Math.min(audio.pcmData.length, Math.round((ends[i] ?? (nextBoundary + strategy.overlapDuration)) * sampleRate))
 				: audio.pcmData.length;
 
 			// Skip if chunk would be empty or too small
@@ -128,7 +133,7 @@ export class WebAudioChunkingService extends ChunkingService {
 			const startTime = startSample / sampleRate;
 			const endTime = endSample / sampleRate;
 			const hasOverlap = i < boundaries.length - 1;
-			const overlapDuration = hasOverlap ? strategy.overlapDuration : 0;
+			const overlapDuration = hasOverlap ? Math.max(0, endTime - nextBoundary) : 0;
 
 			chunks.push({
 				id: chunks.length, // Use actual chunk count, not loop index

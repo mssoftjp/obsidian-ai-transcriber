@@ -14,6 +14,7 @@ export const VIEW_TYPE_TRANSCRIPTION = 'ai-transcriber-view';
 interface TranscriptionPlugin {
 	transcriber?: {
 		cancelTranscription?: () => Promise<boolean>;
+		canCancelTranscription?: () => boolean;
 	};
 }
 
@@ -210,46 +211,21 @@ export class TranscriptionView extends ItemView {
 			});
 		}
 
-		// Get percentage for logging only
-		// const percentage = this.progressTracker.getProgressPercentage();
-
-		// Update status with loading animation
 		if (this.statusEl) {
 			this.statusEl.removeClass('ait-hidden');
-			if (currentTask.status === 'processing') {
-				// Use specific "文字起こし中" for consistency with status bar
-				const statusText = `${t('modal.transcription.transcribing')}${this.loadingAnimation.getLoadingDots()}`;
-				this.statusEl.setText(statusText);
-
-				// Start animation if not running
-				if (!this.loadingAnimation.isRunning()) {
-					this.loadingAnimation.start(() => {
-						if (this.statusEl && currentTask.status === 'processing') {
-							const updatedText = `${t('modal.transcription.transcribing')}${this.loadingAnimation.getLoadingDots()}`;
-							this.statusEl.setText(updatedText);
-						}
-					}, 1000);
-				}
-				} else {
-					// Stop animation for non-processing states
-					this.loadingAnimation.stop();
-					const statusText = t(`common.${currentTask.status}`);
-					this.statusEl.setText(statusText);
-				}
-			}
+			const dots = currentTask.status === 'processing' ? this.loadingAnimation.getLoadingDots() : '';
+			this.statusEl.setText(this.progressTracker.getProgressText(dots));
+		}
 
 		// Update time elapsed
-		if (this.timeEl && currentTask.startTime) {
+		if (this.timeEl) {
 			this.timeEl.removeClass('ait-hidden');
-			const elapsed = Date.now() - currentTask.startTime;
-			this.timeEl.setText(`${t('common.elapsedTime')}: ${this.formatDuration(elapsed)}`);
-		} else if (this.timeEl) {
-			this.timeEl.addClass('ait-hidden');
+			this.timeEl.setText(`${t('common.elapsedTime')}: ${this.progressTracker.getElapsedTime()}`);
 		}
 
 		// Show/hide cancel button
 		if (this.cancelBtnEl) {
-			if (currentTask.status === 'processing') {
+			if (currentTask.status === 'processing' && this.plugin.transcriber?.canCancelTranscription?.() !== false) {
 				this.cancelBtnEl.removeClass('ait-hidden');
 			} else {
 				this.cancelBtnEl.addClass('ait-hidden');
@@ -280,9 +256,9 @@ export class TranscriptionView extends ItemView {
 
 			// 1行目: 文字起こし後のファイル名とタイムスタンプ
 			const header = item.createDiv({ cls: 'history-item-header' });
-			const statusEmoji = this.getStatusEmoji(task.status);
+			const status = t(`common.${task.status}`);
 			const displayName = task.outputFileName || '';
-			header.createSpan({ text: `${statusEmoji} ${displayName}` });
+			header.createSpan({ text: [status, displayName].filter(Boolean).join(' · ') });
 
 			// Time
 			if (task.endTime) {
@@ -308,12 +284,6 @@ export class TranscriptionView extends ItemView {
 					text: task.preview,
 					cls: 'transcription-preview'
 				});
-			} else if (task.status === 'partial') {
-				const percentage = Math.round((task.completedChunks / task.totalChunks) * 100);
-				details.createSpan({
-					text: `${percentage}% ${t('common.completed')}`,
-					cls: 'partial-info'
-				});
 			} else if (task.transcriptionTimestamp) {
 				details.createSpan({
 					text: task.transcriptionTimestamp,
@@ -334,24 +304,6 @@ export class TranscriptionView extends ItemView {
 	private updateControlsDisplay() {
 		// No need to update controls since cancel button is now in the progress section
 	}
-
-	private getStatusEmoji(_status: string): string {
-		// No emojis - return empty string
-		return '';
-	}
-
-	private formatDuration(ms: number): string {
-		const seconds = Math.floor(ms / 1000);
-		const minutes = Math.floor(seconds / 60);
-		const remainingSeconds = seconds % 60;
-
-		if (minutes > 0) {
-			return `${minutes}:${remainingSeconds.toString().padStart(2, '0')}`;
-		} else {
-			return `${seconds}s`;
-		}
-	}
-
 
 	private formatTime(timestamp: number): string {
 		const date = new Date(timestamp);
@@ -374,10 +326,7 @@ export class TranscriptionView extends ItemView {
 
 		// Cancel through the plugin's transcriber
 		if (this.plugin.transcriber && typeof this.plugin.transcriber.cancelTranscription === 'function') {
-			const cancelled = await this.plugin.transcriber.cancelTranscription();
-			if (cancelled) {
-				new Notice(t('notices.transcriptionCancelled'));
-			}
+			await this.plugin.transcriber.cancelTranscription();
 		} else {
 			new Notice(t('errors.general'));
 		}

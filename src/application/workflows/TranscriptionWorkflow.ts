@@ -10,13 +10,14 @@ import { t } from '../../i18n';
 import { Logger } from '../../utils/Logger';
 
 import type { AudioPipeline } from '../../core/audio/AudioPipeline';
-import type { AudioInput, AudioChunk } from '../../core/audio/AudioTypes';
+import type { AudioInput, AudioChunk, ProcessedAudio } from '../../core/audio/AudioTypes';
 import type { ChunkStrategy } from '../../core/chunking/ChunkingTypes';
 import type { TranscriptionStrategy } from '../../core/transcription/TranscriptionStrategy';
 import type { TranscriptionOptions } from '../../core/transcription/TranscriptionTypes';
 import type { TFile } from 'obsidian';
 
 export interface WorkflowOptions {
+	processedAudio?: ProcessedAudio;
 	startTime?: number;
 	endTime?: number;
 	language?: string;
@@ -41,6 +42,7 @@ export interface WorkflowResult {
 	modelUsed?: string;
 	/** Whether the result is partial due to cancellation or error */
 	partial?: boolean;
+	successfulChunks?: number;
 	/** Error message if partial */
 	error?: string;
 }
@@ -164,6 +166,9 @@ export class TranscriptionWorkflow {
 				if (result.partial !== undefined) {
 					workflowResult.partial = result.partial;
 				}
+				if (result.successfulChunks !== undefined) {
+					workflowResult.successfulChunks = result.successfulChunks;
+				}
 				if (result.error !== undefined) {
 					workflowResult.error = result.error;
 				}
@@ -214,6 +219,7 @@ export class TranscriptionWorkflow {
 	): AudioInput {
 		return {
 			data: audioBuffer,
+			...(options.processedAudio ? { processedAudio: options.processedAudio } : {}),
 			fileName: options.sourceFileName ?? file.name,
 			extension: options.sourceExtension ?? file.extension,
 			size: audioBuffer.byteLength

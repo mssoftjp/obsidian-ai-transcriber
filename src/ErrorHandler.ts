@@ -24,10 +24,14 @@ export class ErrorHandler {
 	 */
 	static handleError(error: Error | string, context?: string): UserFriendlyError {
 		const errorMessage = typeof error === 'string' ? error : error.message;
-			const errorName = typeof error === 'string' ? 'Error' : error.name;
+		const errorName = typeof error === 'string' ? 'Error' : error.name;
 
-			// Log the error
-			this.logger.error(`${context ?? 'Unknown context'}: ${errorMessage}`, error);
+		this.logger.error(`${context ?? 'Unknown context'}: ${errorMessage}`, error);
+
+		const mediaMessage = this.getMediaErrorMessage(error);
+		if (mediaMessage) {
+			return { title: t('errors.titles.audioProcessError'), message: mediaMessage };
+		}
 
 		// API-related errors
 		if (this.isApiError(errorMessage)) {
@@ -83,6 +87,20 @@ export class ErrorHandler {
 	static handleAndDisplay(error: Error | string, context?: string): void {
 		const userError = this.handleError(error, context);
 		this.displayError(userError);
+	}
+
+	static getMediaErrorMessage(error: unknown): string | undefined {
+		if (typeof error !== 'object' || error === null || !('code' in error)) {
+			return undefined;
+		}
+		switch (error.code) {
+			case 'MULTIPLE_AUDIO_TRACKS':
+				return t('errors.messages.multipleAudioTracks');
+			case 'MEDIA_WORK_BUDGET_EXCEEDED':
+				return t('errors.messages.mediaWorkBudgetExceeded');
+			default:
+				return undefined;
+		}
 	}
 
 	// Private helper methods for error classification

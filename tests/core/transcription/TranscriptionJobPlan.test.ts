@@ -9,7 +9,7 @@ interface JobPlanInput {
 
 interface JobPlan {
 	mode: 'direct' | 'client';
-	concurrency: 1;
+	concurrency: number;
 }
 
 type CreateJobPlan = (input: JobPlanInput) => JobPlan;
@@ -44,6 +44,23 @@ const baseInput: JobPlanInput = {
 };
 
 describe('createTranscriptionJobPlan', () => {
+	it.each(['flac', 'OGG'])('permits direct GPT Transcribe %s uploads only for whole files', extension => {
+		const input = { ...baseInput, model: 'gpt-transcribe', extension };
+		const planner = loadPlanner();
+		expect(planner?.createPlan(input).mode).toBe('direct');
+		expect(planner?.canFallBack(input)).toBe(true);
+		expect(planner?.createPlan({ ...input, vadMode: 'local' }).mode).toBe('client');
+		expect(planner?.canFallBack({ ...input, startTime: 1 })).toBe(false);
+	});
+
+	it.each([[25_000_000, 'direct'], [25_000_001, 'client']] as const)(
+		'uses the file guide boundary at %i bytes', (fileSizeBytes, mode) => {
+			const input = { ...baseInput, model: 'gpt-transcribe', fileSizeBytes };
+			expect(loadPlanner()?.createPlan(input).mode).toBe(mode);
+			expect(loadPlanner()?.canFallBack(input)).toBe(mode === 'direct');
+		}
+	);
+
 	it('uses direct upload for an eligible GPT Transcribe file', () => {
 		const planner = loadPlanner();
 		expect(planner).not.toBeNull();
@@ -89,6 +106,18 @@ describe('createTranscriptionJobPlan', () => {
 		expect(planner.createPlan(input)).toEqual({
 			mode: 'client',
 			concurrency: 1
+		});
+	});
+
+	it.each([
+		['gpt-transcribe', 2],
+		['gpt-4o-transcribe', 1],
+		['gpt-4o-mini-transcribe', 1],
+		['whisper-1-ts', 1]
+	])('plans client concurrency for %s as %i', (model, concurrency) => {
+		expect(loadPlanner()?.createPlan({ ...baseInput, model, vadMode: 'local' })).toEqual({
+			mode: 'client',
+			concurrency
 		});
 	});
 

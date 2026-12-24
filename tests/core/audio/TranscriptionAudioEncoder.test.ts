@@ -1,10 +1,12 @@
 import { encodePcmForTranscription } from '../../../src/core/audio/TranscriptionAudioEncoder';
+import * as cooperative from '../../../src/core/utils/CooperativeTask';
 
 const originalAudioEncoder = Object.getOwnPropertyDescriptor(globalThis, 'AudioEncoder');
 const originalAudioData = Object.getOwnPropertyDescriptor(globalThis, 'AudioData');
 
 describe('encodePcmForTranscription', () => {
 	afterEach(() => {
+		jest.restoreAllMocks();
 		restoreGlobal('AudioEncoder', originalAudioEncoder);
 		restoreGlobal('AudioData', originalAudioData);
 		MockAudioEncoder.supported = true;
@@ -22,6 +24,29 @@ describe('encodePcmForTranscription', () => {
 		expect(result.mimeType).toBe('audio/webm');
 		expect(result.codec).toBe('opus');
 		expect(Array.from(new Uint8Array(result.data).subarray(0, 4))).toEqual([0x1A, 0x45, 0xDF, 0xA3]);
+		expect(MockAudioEncoder.closed).toBe(true);
+	});
+
+	it('releases the encoder if cancelled while waiting for capacity', async () => {
+		installWebCodecsMocks();
+		const controller = new AbortController();
+		jest.spyOn(MockAudioEncoder.prototype, 'encodeQueueSize', 'get').mockReturnValue(128);
+		const wait = jest.spyOn(cooperative, 'yieldToEventLoop').mockImplementation(async signal => {
+			controller.abort();
+			cooperative.throwIfAborted(signal);
+		});
+		await expect(encodePcmForTranscription(new Float32Array(640), 16_000, controller.signal))
+			.rejects.toMatchObject({ name: 'AbortError' });
+		expect(wait).toHaveBeenCalledTimes(1);
+		expect(MockAudioEncoder.closed).toBe(true);
+	});
+
+	it('discards a short Opus stream even when flush succeeds', async () => {
+		installWebCodecsMocks();
+		jest.spyOn(MockAudioEncoder.prototype, 'encode').mockImplementationOnce(() => {});
+		const result = await encodePcmForTranscription(new Float32Array(640), 16_000);
+		expect(result.codec).toBe('pcm');
+		expect(result.data.byteLength).toBe(44 + 640 * 2);
 		expect(MockAudioEncoder.closed).toBe(true);
 	});
 
@@ -58,7 +83,7 @@ class MockAudioEncoder {
 		return { supported: MockAudioEncoder.supported, config };
 	}
 
-	readonly encodeQueueSize = 0;
+	get encodeQueueSize(): number { return 0; }
 	private readonly output: EncodedAudioChunkOutputCallback;
 
 	constructor(init: AudioEncoderInit) {

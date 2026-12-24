@@ -113,11 +113,6 @@ export class GPT4oTranscriptionService extends TranscriptionService {
 			}
 		}
 
-		// Warning for multilingual content
-		if (request.options.language === 'auto') {
-			warnings.push(`${this.modelName} may transliterate non-native words to katakana in Japanese mode. Consider using Whisper for multilingual content.`);
-		}
-
 		// Estimate cost
 		const cost = this.estimateCost(duration);
 

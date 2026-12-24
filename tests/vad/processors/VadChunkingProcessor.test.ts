@@ -98,7 +98,7 @@ describe('VADChunkingProcessor bounded renderer work', () => {
 			expect(first.startTime).toBe(0);
 			expect(first.endTime).toBeCloseTo(20.1, 6);
 			expect(second.startTime).toBeCloseTo(first.endTime - 5, 6);
-			expect(second.endTime).toBeCloseTo(34.98, 6);
+			expect(second.endTime).toBe(35);
 			expect(first.overlapDuration).toBe(5);
 			expect(second.overlapDuration).toBe(5);
 			expect(first.codec).toBe('pcm');
@@ -127,9 +127,20 @@ describe('VADChunkingProcessor bounded renderer work', () => {
 			expect(chunks[1]?.endTime).toBeGreaterThanOrEqual(55);
 			expect(chunks[1]?.endTime).toBeLessThanOrEqual(55.03);
 			expect(chunks[2]?.startTime).toBeCloseTo((chunks[1]?.endTime ?? 0) - 5, 6);
-			expect(chunks[2]?.endTime).toBeCloseTo(64.98, 6);
+			expect(chunks[2]?.endTime).toBe(65);
 			expect(chunks.every(chunk => chunk.overlapDuration === 5)).toBe(true);
 			expect(processor.secondaryExtractionCalls).toBe(0);
+		} finally {
+			await processor.cleanup();
+		}
+	});
+
+	it('keeps the trailing partial frame when the last frame cannot be classified', async () => {
+		const processor = createProcessor(frameIndex => frameIndex === 1000 ? -1 : 0);
+		const samples = 480 * 1000 + 100;
+		try {
+			const { chunks } = await processor.processAudioWithChunking(new Float32Array(samples), SAMPLE_RATE);
+			expect(chunks[chunks.length - 1]?.endTime).toBe(samples / SAMPLE_RATE);
 		} finally {
 			await processor.cleanup();
 		}
@@ -190,6 +201,6 @@ function createProcessor(decideFrame?: (frameIndex: number) => number): Instrume
 }
 
 function expectedWavByteLength(startTime: number, endTime: number): number {
-	const samples = Math.floor(endTime * SAMPLE_RATE) - Math.floor(startTime * SAMPLE_RATE);
+	const samples = Math.round(endTime * SAMPLE_RATE) - Math.round(startTime * SAMPLE_RATE);
 	return 44 + samples * Int16Array.BYTES_PER_ELEMENT;
 }

@@ -26,6 +26,7 @@ describe('VADPreprocessor operation ownership', () => {
 			.mockRejectedValue(new Error('WebAssembly.instantiate failed'));
 		const preprocessor = new VADPreprocessor(new App(), { enabled: true });
 		const sourceBuffer = new ArrayBuffer(16);
+		const onProcessedAudio = jest.fn();
 		const converter: ConverterStub = {
 			decodeAudioFile: jest.fn(),
 			encodeToWAV: jest.fn(),
@@ -40,8 +41,9 @@ describe('VADPreprocessor operation ownership', () => {
 				createFile(),
 				undefined,
 				undefined,
-				{ sourceBuffer }
+				{ sourceBuffer, onProcessedAudio }
 			)).resolves.toBe(sourceBuffer);
+			expect(onProcessedAudio).not.toHaveBeenCalled();
 			expect(converter.decodeAudioFile).not.toHaveBeenCalled();
 		} finally {
 			initialize.mockRestore();
@@ -57,6 +59,7 @@ describe('VADPreprocessor operation ownership', () => {
 		const preprocessor = new VADPreprocessor(new App(), { enabled: true });
 		const sourceBuffer = new ArrayBuffer(16);
 		const trimmedWav = new ArrayBuffer(12);
+		const onProcessedAudio = jest.fn();
 		const audioData = new Float32Array([0.1, 0.2]);
 		const converter: ConverterStub = {
 			decodeAudioFile: jest.fn().mockResolvedValue({
@@ -77,8 +80,11 @@ describe('VADPreprocessor operation ownership', () => {
 				createFile(),
 				5,
 				10,
-				{ sourceBuffer }
+				{ sourceBuffer, onProcessedAudio }
 			)).resolves.toBe(trimmedWav);
+			expect(onProcessedAudio).toHaveBeenCalledWith({
+				pcmData: audioData, sampleRate: 16_000, duration: 2 / 16_000, channels: 1
+			});
 			expect(converter.decodeAudioFile).toHaveBeenCalledWith(
 				sourceBuffer,
 				'mp3',
@@ -89,6 +95,33 @@ describe('VADPreprocessor operation ownership', () => {
 			initialize.mockRestore();
 			getPluginDir.mockRestore();
 		}
+	});
+
+	it('does not hand over PCM when encoding is cancelled', async () => {
+		const preprocessor = new VADPreprocessor(new App(), { enabled: true });
+		const audioData = new Float32Array([0.1, 0.2]);
+		const onProcessedAudio = jest.fn();
+		Object.assign(preprocessor, {
+			initialized: true,
+			processor: {
+				processAudio: jest.fn().mockResolvedValue({
+					processedAudio: audioData,
+					segments: [{ start: 0, end: 2 / 16_000 }],
+					statistics: { totalSegments: 1, speechRatio: 1 }
+				})
+			},
+			audioConverter: {
+				decodeAudioFile: jest.fn().mockResolvedValue({
+					audioData, sampleRate: 16_000, rangeApplied: false, rangeStart: 0, rangeEnd: 2 / 16_000
+				}),
+				encodeToWAV: jest.fn().mockRejectedValue(new DOMException('cancelled', 'AbortError'))
+			}
+		});
+
+		await expect(preprocessor.processFile(createFile(), undefined, undefined, {
+			sourceBuffer: new ArrayBuffer(16), onProcessedAudio
+		})).rejects.toMatchObject({ name: 'AbortError' });
+		expect(onProcessedAudio).not.toHaveBeenCalled();
 	});
 
 	it('reuses the controller buffer and passes one signal through every stage', async () => {
@@ -135,13 +168,20 @@ describe('VADPreprocessor operation ownership', () => {
 		internals.initialized = true;
 		internals.audioConverter = converter;
 
+		const onTimeline = jest.fn();
+		const onProcessedAudio = jest.fn();
 		await expect(preprocessor.processFile(
 			createFile(),
 			undefined,
 			undefined,
-			{ sourceBuffer, signal: abortController.signal }
+			{ sourceBuffer, signal: abortController.signal, onTimeline, onProcessedAudio }
 		)).resolves.toBe(processedWav);
 
+		expect(onTimeline).toHaveBeenCalledWith(expect.any(Function));
+		expect(onProcessedAudio).toHaveBeenCalledTimes(1);
+		expect(onProcessedAudio).toHaveBeenCalledWith({
+			pcmData: audioData, sampleRate: 16_000, duration: 2 / 16_000, channels: 1
+		});
 		expect(readBinary).not.toHaveBeenCalled();
 		expect(converter.decodeAudioFile).toHaveBeenCalledWith(
 			sourceBuffer,
@@ -161,6 +201,17 @@ describe('VADPreprocessor operation ownership', () => {
 			16_000,
 			abortController.signal
 		);
+
+		onProcessedAudio.mockClear();
+		await expect(preprocessor.processFile(createFile(), undefined, undefined, {
+			sourceBuffer, onProcessedAudio, reusePcm: true, preserveUnchanged: true
+		})).resolves.toBe(sourceBuffer);
+		expect(onProcessedAudio).not.toHaveBeenCalled();
+		await expect(preprocessor.processFile(createFile(), undefined, undefined, {
+			sourceBuffer, onProcessedAudio, reusePcm: true
+		})).resolves.toBe(sourceBuffer);
+		expect(onProcessedAudio).toHaveBeenCalledTimes(1);
+		expect(converter.encodeToWAV).toHaveBeenCalledTimes(1);
 	});
 });
 

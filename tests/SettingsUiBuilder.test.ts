@@ -6,6 +6,8 @@ import ja from '../src/i18n/translations/ja';
 import ko from '../src/i18n/translations/ko';
 import zh from '../src/i18n/translations/zh';
 
+import type { Setting } from 'obsidian';
+
 interface FakeElementOptions {
 	cls?: string;
 	text?: string;
@@ -56,7 +58,7 @@ describe('SettingsUIBuilder descriptions', () => {
 		setLocale('en');
 	});
 
-	it('renders profile-driven model comparisons as four separate list items', () => {
+	it('renders profile-driven model comparisons as separate list items', () => {
 		const fragment = new FakeElement('fragment');
 		globalThis.createFragment = () => fragment as unknown as DocumentFragment;
 
@@ -70,27 +72,23 @@ describe('SettingsUIBuilder descriptions', () => {
 		const list = comparison?.children.find(child => child.tagName === 'ul');
 
 		expect(comparison).toBeDefined();
-		expect(list?.children).toHaveLength(4);
+		expect(list?.children).toHaveLength(2);
 		expect(list?.children.every(child => child.tagName === 'li')).toBe(true);
 		expect(list?.children.map(child => child.textContent)).toEqual([
 			'GPT Transcribe: Latest high-accuracy model (recommended)',
-			'GPT-4o transcribe: Existing high-accuracy model',
-			'GPT-4o mini transcribe: Lowest-cost GPT transcription option',
-			'Whisper-1: Use when timestamps are needed'
+			'Whisper-1: Use when timestamps are needed (until 2027-02-26)'
 		]);
 	});
 
 	it.each([
-		['ja', ['最新の高精度モデル（推奨）', '既存の高精度モデル', 'GPT系で最も低コスト', 'タイムスタンプが必要な場合']],
-		['zh', ['最新高精度模型（推荐）', '现有的高精度模型', '成本最低的 GPT 转录选项', '需要时间戳时使用']],
-		['ko', ['최신 고정확도 모델(권장)', '기존 고정확도 모델', '가장 저렴한 GPT 전사 옵션', '타임스탬프가 필요할 때 사용']]
+		['ja', ['最新の高精度モデル（推奨）', 'タイムスタンプが必要な場合（2027年2月26日提供終了）']],
+		['zh', ['最新高精度模型（推荐）', '需要时间戳时使用（2027年2月26日停用）']],
+		['ko', ['최신 고정확도 모델(권장)', '타임스탬프가 필요할 때 사용(2027년 2월 26일 종료)']]
 	])('uses the approved model descriptions for %s', (locale, expected) => {
 		setLocale(locale);
 
 		expect([
 			t('settings.model.gptTranscribeDesc'),
-			t('settings.model.gpt4oDesc'),
-			t('settings.model.gpt4oMiniDesc'),
 			t('settings.model.whisperDesc')
 		]).toEqual(expected);
 	});
@@ -108,6 +106,28 @@ describe('SettingsUIBuilder descriptions', () => {
 				getModelLabel(model: 'gpt-transcribe'): string;
 			}).getModelLabel('gpt-transcribe')
 		).toBe(expected);
+	});
+
+	it('offers only selectable models in the default-model dropdown', () => {
+		globalThis.createFragment = () => new FakeElement('fragment') as unknown as DocumentFragment;
+		const addOption = jest.fn();
+		const dropdown = { addOption, setValue: jest.fn(), onChange: jest.fn() };
+		const setting = {
+			setName: jest.fn().mockReturnThis(),
+			setDesc: jest.fn().mockReturnThis(),
+			addDropdown: jest.fn((render: (component: typeof dropdown) => void) => render(dropdown))
+		};
+
+		SettingsUIBuilder.configureModelSetting(
+			setting as unknown as Setting,
+			structuredClone(DEFAULT_API_SETTINGS),
+			jest.fn()
+		);
+
+		expect(addOption.mock.calls).toEqual([
+			['gpt-transcribe', 'GPT Transcribe (recommended)'],
+			['whisper-1-ts', 'Whisper-1 (with timestamps, until 2027-02-26)']
+		]);
 	});
 
 	it('renders the supported VAD modes as separate comparison items', () => {

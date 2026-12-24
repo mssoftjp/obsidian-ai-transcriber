@@ -1,6 +1,6 @@
 # AI Transcriber
 
-A speech-to-text plugin for Obsidian that uses OpenAI transcription models, including GPT Transcribe, GPT-4o Transcribe, GPT-4o Mini Transcribe, and Whisper.
+Transcribe recorded audio and video in Obsidian with GPT Transcribe. For segment timestamps, the plugin also supports Whisper until its scheduled shutdown.
 
 ## Features
 
@@ -22,9 +22,9 @@ Supported extensions:
 
 Notes:
 - WMA support is limited to unencrypted WMA Standard (`wmav1`/`wmav2`) in an ASF container. WMA Pro, WMA Lossless, WMA Voice, and DRM-protected files are not supported.
-- Video files are processed by extracting the audio track. Support depends on the file codec/DRM and your environment; if it fails, convert to an audio format (e.g., `m4a`, `wav`, `mp3`).
+- For compatible MP4 and MOV files, the plugin copies the AAC track into an audio-only M4A without recompression. Other videos require local audio decoding. When multiple audio tracks are detected, extract the desired track first. Codec, container, and DRM restrictions may prevent detection or decoding.
 - AVI is accepted by the picker, but common AVI codec combinations may not decode in Chromium/Obsidian. Convert an AVI that fails to `m4a`, `wav`, or `mp3`.
-- The external file picker currently supports up to **500MB** per file. Workflows that decode media in the Obsidian renderer (including time ranges, local VAD, and formats that cannot use direct upload) accept at most **128MiB** of encoded media and **2 hours** of decoded audio, with an additional memory-work budget. Eligible OpenAI file-transcription models can upload supported files directly, bypassing this local decode limit while remaining subject to provider/model limits. Split or convert files that exceed the applicable limit.
+- Files up to **128 MiB** can be selected. Local decoding is limited to **2 hours** of source audio and a memory budget, even for a selected range. Eligible direct uploads bypass the decoding limit and must fit within **25 MB**.
 
 ## Requirements
 
@@ -67,11 +67,9 @@ Notes:
 2. Enter your OpenAI API key
 3. Choose your preferred transcription model:
    - **GPT Transcribe** (`gpt-transcribe`): Default and recommended for recorded speech
-   - **GPT-4o Transcribe** (`gpt-4o-transcribe`): Existing high-accuracy option
-   - **GPT-4o Mini Transcribe** (`gpt-4o-mini-transcribe`): Lowest-cost GPT transcription option
-   - **Whisper** (`whisper-1` / `whisper-1-ts`): Use the timestamp mode when timestamps are required
+   - **Whisper with timestamps** (`whisper-1-ts`): Requests segment timestamps from `whisper-1`. Times refer to the original recording, including when a range is selected or local VAD removes silence. OpenAI [plans to retire this model on February 26, 2027](https://developers.openai.com/api/docs/deprecations#2026-08-26-transcription-models).
 
-OpenAI does not provide a `gpt-transcribe-mini` model or a transcription `reasoning_effort` setting. Choose GPT-4o Mini Transcribe explicitly when lower cost is the priority. Existing valid saved model selections are preserved; GPT Transcribe is used for new settings and recovery from a missing or invalid model value.
+Saved GPT-4o Transcribe, GPT-4o Mini Transcribe and non-timestamp Whisper selections switch to `gpt-transcribe` automatically. This changes estimated audio costs, including an increase for former Mini users. Check the estimate before starting. The timestamp option stays selected if you used it previously. GPT Transcribe does not return equivalent segment timestamps.
 
 #### Optional: Local VAD (fvad.wasm)
 
@@ -97,7 +95,7 @@ Local VAD can reduce uploaded audio and may reduce transcription cost when recor
 
 ### API Settings
 - **API Key**: Your OpenAI API key (saved only when Electron safeStorage is available)
-- **Model Selection**: Choose GPT Transcribe (`gpt-transcribe`), GPT-4o Transcribe (`gpt-4o-transcribe`), GPT-4o Mini Transcribe (`gpt-4o-mini-transcribe`), or Whisper (`whisper-1` / `whisper-1-ts`)
+- **Model Selection**: GPT Transcribe for recorded speech or Whisper for segment timestamps
 - **Language**: Specify a language (settings serve as a baseline, but the API will detect as appropriate)
 
 ### Output Settings
@@ -116,7 +114,7 @@ This plugin requires an internet connection and communicates with the following 
 
 - **OpenAI API** (api.openai.com): Used for audio transcription and text processing
   - Audio data is sent to OpenAI for transcription
-  - Transcribed text and related information are sent only when AI post-processing is enabled
+  - AI post-processing requires confirmation for each file. Related information is optional. Partial and timestamped results skip post-processing to preserve missing sections and times. For complete text, this sends the transcript and related information to `gpt-6.1-terra` via the Responses API with `store: false`. This incurs additional token charges.
   - Definite dictionary corrections use no API and have no additional charge
   - When both features are enabled, only relevant contextual dictionary entries are sent with the existing AI post-processing request; AI post-processing charges apply
   - API key is sent with each request for authentication
@@ -130,13 +128,16 @@ Links to GitHub, OpenAI documentation, and Buy Me a Coffee are documentation or 
 - **Vault writes**: The plugin creates a new transcription note with its complete body in the output folder you choose. Files selected outside the vault are copied into the plugin-owned `ai-transcriber-temp` folder (or an owned `ai-transcriber-temp-managed` / numbered alternative when that path is occupied), removed when processing or cancellation ends, and recovered for cleanup after an interrupted session on the next startup. The plugin may also place `fvad.wasm` in its plugin folder when you explicitly choose a local VAD file.
 - **Manual recovery display**: If creating a transcription note fails, the plugin shows the complete generated Markdown in a visible recovery window so you can restore it manually.
 - **Local VAD WASM**: `fvad.wasm` is an optional WebRTC VAD module from `@echogarden/fvad-wasm`. It is used only for local voice activity detection when configured.
-- **Base64 encoding**: Base64 is used for API-key storage wrappers and realtime audio encoding. It is not used to hide network endpoints or telemetry.
+- **Base64 encoding**: Base64 is used for API-key storage wrappers. It is not used to hide network endpoints or telemetry.
 
 ## Privacy and Security
 
 - New OpenAI API keys are saved only when Electron safeStorage is available. If OS encryption is unavailable, the plugin warns you and does not persist the new key. Legacy XOR-wrapped values remain readable for migration but are not used for new storage
-- Eligible GPT Transcribe and GPT-4o transcription files may be uploaded directly as an automatic transport optimization; time ranges, local VAD, large files, and unsupported direct-upload formats are processed locally before upload. Ordinary file-transcription requests do not request server-side chunking
+- Eligible GPT Transcribe files may be uploaded directly as an automatic transport optimization; time ranges, local VAD, large files, and unsupported direct-upload formats are processed locally before upload. Ordinary file-transcription requests do not request server-side chunking
+- **Reduce upload data** is off by default. For eligible whole PCM WAV and FLAC files up to about 12 minutes, GPT Transcribe can convert to mono 16 kHz Opus (48 kbps target) when both estimated and actual savings reach 50% and 5 MB. If optional conversion fails, the original is used. Lossy files are never recompressed for savings alone. Raw AAC requires local processing.
+- GPT Transcribe sends locally processed audio up to about 12 minutes in one request when it fits. Longer local jobs use roughly five-minute chunks. These are plugin choices, not API duration limits.
 - Locally processed chunks use WebCodecs Opus in an audio-only WebM container when the current Obsidian runtime supports it, reducing uploaded bytes. If capability detection, encoding, or container creation fails, the plugin falls back to 16 kHz mono WAV before making the request
+- For long recordings split locally, GPT Transcribe processes up to two chunks at a time and merges them in recording order. The cost estimate includes the planned 30 seconds of repeated audio at each boundary. Actual upload duration can vary with voice activity detection.
 - For a selected time range, only that processed range is encoded into upload chunks; the full original recording is not attached to the range request
 - No telemetry or usage data is collected by this plugin
 - Completed transcription notes are saved to your local vault. Plugin data retains only the bounded history fields described above, including the short preview
@@ -205,7 +206,7 @@ Notable third-party components:
 
 # AI Transcriber
 
-GPT Transcribe、GPT-4o Transcribe、GPT-4o Mini Transcribe、Whisperなど、OpenAIの文字起こしモデルを使用するObsidian用の音声認識テキスト変換プラグインです。
+Obsidianで録音・録画ファイルをGPT Transcribeで文字起こしするプラグインです。区間ごとのタイムスタンプが必要な場合は、提供終了までWhisperも利用できます。
 
 ## 機能
 
@@ -227,9 +228,9 @@ GPT Transcribe、GPT-4o Transcribe、GPT-4o Mini Transcribe、Whisperなど、Op
 
 補足:
 - WMAは、ASFコンテナ内の暗号化されていないWMA Standard（`wmav1`/`wmav2`）のみ対応します。WMA Pro、WMA Lossless、WMA Voice、DRM保護ファイルには対応していません。
-- 動画ファイルは音声トラックを抽出して処理します。コーデック/DRMや環境によっては失敗する場合があるため、その場合は音声形式（例: `m4a`, `wav`, `mp3`）に変換してお試しください。
+- 対応するMP4・MOVはAAC音声を再圧縮せずにM4Aへ取り出します。それ以外の動画はローカルで音声をデコードします。複数の音声トラックを検出した場合は、必要なトラックを先に取り出してください。ファイル構成やコーデック、DRMによっては検出・デコードできない場合があります。
 - AVIはファイル選択の対象ですが、一般的なAVIのコーデック構成でもChromium/Obsidianでデコードできない場合があります。失敗するAVIは`m4a`、`wav`、`mp3`へ変換してください。
-- Vault外から選択するファイルは現状 **最大500MB** までです。Obsidian のレンダラー内でメディアをデコードする処理（時間範囲指定、ローカルVAD、直接送信できない形式など）は、エンコード済みデータ **128MiB**、デコード後の音声 **2時間** を上限とし、別途メモリ使用量の上限も適用します。条件を満たすOpenAIファイル文字起こしモデルの直接送信はこのローカルデコード上限の対象外ですが、プロバイダーおよびモデル側の制限が適用されます。該当する上限を超える場合は、ファイルを分割または変換してください。
+- ファイルの上限は**128MiB**です。ローカルでデコードする場合は、範囲指定時も元の音声が**2時間以内**で、メモリ使用量の上限に収まる必要があります。直接送信できる音声にはこの時間制限はなく、送信容量の上限は**25MB**です。
 
 ## 必要条件
 
@@ -272,11 +273,9 @@ GPT Transcribe、GPT-4o Transcribe、GPT-4o Mini Transcribe、Whisperなど、Op
 2. OpenAI APIキーを入力
 3. 希望の文字起こしモデルを選択:
    - **GPT Transcribe** (`gpt-transcribe`): 録音済み音声向けの推奨モデルで、新規設定の既定値
-   - **GPT-4o Transcribe** (`gpt-4o-transcribe`): 既存の高精度モデル
-   - **GPT-4o Mini Transcribe** (`gpt-4o-mini-transcribe`): GPT系で最も低コスト
-   - **Whisper** (`whisper-1` / `whisper-1-ts`): タイムスタンプが必要な場合はタイムスタンプありを選択
+   - **Whisper（タイムスタンプあり）**（`whisper-1-ts`）は、`whisper-1`から区間ごとの時刻を取得します。範囲指定やローカルVADでの無音除去を使った場合も、元の録音を基準に時刻を表示します。[OpenAIは2027年2月26日に提供を終了する予定です](https://developers.openai.com/api/docs/deprecations#2026-08-26-transcription-models)。
 
-OpenAIには `gpt-transcribe-mini` モデルや、文字起こしの `reasoning_effort` 設定はありません。コストを優先する場合はGPT-4o Mini Transcribeを明示的に選択してください。既存の有効な保存済みモデル選択は維持され、GPT Transcribeは新規設定、およびモデル値の欠落・不正時の復旧先に使用されます。
+従来のGPT-4o Transcribe、GPT-4o Mini Transcribe、タイムスタンプなしのWhisperを選択していた場合は、`gpt-transcribe`に自動で切り替わります。特にMiniからの移行では費用が上がるため、開始前に見積額をご確認ください。タイムスタンプありの設定は維持します。GPT Transcribeでは同等の区間時刻を取得できません。
 
 #### ローカルVAD（任意 / fvad.wasm）
 
@@ -302,7 +301,7 @@ OpenAIには `gpt-transcribe-mini` モデルや、文字起こしの `reasoning_
 
 ### API設定
 - **APIキー**: OpenAI APIキー（Electron safeStorageを利用できる場合にのみ保存）
-- **モデル選択**: GPT Transcribe（`gpt-transcribe`）、GPT-4o Transcribe（`gpt-4o-transcribe`）、GPT-4o Mini Transcribe（`gpt-4o-mini-transcribe`）、Whisper（`whisper-1` / `whisper-1-ts`）から選択
+- **モデル選択**: 録音の文字起こしにはGPT Transcribe、区間時刻が必要な場合はWhisperを選択
 - **言語**: 言語を指定（設定を基本としつつもAPI側で適宜判別）
 
 ### 出力設定
@@ -321,7 +320,7 @@ OpenAIには `gpt-transcribe-mini` モデルや、文字起こしの `reasoning_
 
 - **OpenAI API** (api.openai.com): 音声の文字起こしとテキスト処理に使用
   - 音声データは文字起こしのためOpenAIに送信されます
-  - 文字起こしテキストと関連情報は、AI後処理を有効にした場合にのみ送信されます
+  - AI後処理はファイルごとに許可が必要です。関連情報の入力は任意です。部分結果やタイムスタンプ付きの結果では、欠損表示や時刻を保つため後処理を省略します。許可した通常の結果では、文字起こし結果と関連情報をResponses API経由で`gpt-6.1-terra`に送信します（`store: false`）。別途トークン料金がかかります。
   - 固定補正はAPIを使わないため、追加料金はかかりません
   - 両方を有効にした場合、関連する文脈補正だけを既存のAI後処理リクエストに含めます。AI後処理の料金がかかります
   - APIキーは認証のため各リクエストと共に送信されます
@@ -335,13 +334,16 @@ GitHub、OpenAIドキュメント、Buy Me a Coffeeへのリンクは、ドキ�
 - **Vaultへの書き込み**: 選択した出力フォルダに、完全な本文を含む新しい文字起こしノートを一度で作成します。Vault外から選択したファイルはプラグイン所有の `ai-transcriber-temp` フォルダ（既存データがある場合は所有権を明示した `ai-transcriber-temp-managed` または連番の代替フォルダ）へ一時コピーし、処理完了時またはキャンセル時に削除します。中断による残存ファイルは次回起動時に清掃します。また、ユーザーがローカルVADファイルを明示的に選択した場合は `fvad.wasm` をプラグインフォルダへ配置することがあります。
 - **手動復旧表示**: 文字起こしノートの作成に失敗した場合、生成済みの完全なMarkdownを復旧用ウィンドウに表示し、手動で復元できるようにします。
 - **ローカルVAD WASM**: `fvad.wasm` は `@echogarden/fvad-wasm` 由来の任意のWebRTC VADモジュールです。ローカル音声区間検出を設定した場合にのみ使用します。
-- **Base64エンコード**: Base64はAPIキー保存用ラッパーとリアルタイム音声エンコードに使用します。通信先やテレメトリーを隠す目的では使用していません。
+- **Base64エンコード**: Base64はAPIキー保存用ラッパーに使用します。通信先やテレメトリーを隠す目的では使用していません。
 
 ## プライバシーとセキュリティ
 
 - 新しいOpenAI APIキーはElectron safeStorageを利用できる場合にのみ保存します。OS暗号化を利用できない場合は警告を表示し、新しいキーを永続化しません。旧XOR形式は移行のため読み取り互換性だけを維持します
-- 条件を満たすGPT TranscribeおよびGPT-4o文字起こし向けファイルは、通信経路の最適化として自動的に直接送信する場合があります。時間範囲・ローカルVAD・大容量・直接送信非対応形式は送信前にローカル処理します。通常のファイル文字起こしでは、サーバー側チャンク処理を要求しません
+- 条件を満たすGPT Transcribe文字起こし向けファイルは、通信経路の最適化として自動的に直接送信する場合があります。時間範囲・ローカルVAD・大容量・直接送信非対応形式は送信前にローカル処理します。通常のファイル文字起こしでは、サーバー側チャンク処理を要求しません
+- 「通信量を節約」は初期設定でオフです。オンの場合、GPT Transcribeで直接送信できる約12分以内のPCM WAV・FLACを、予測と実測の両方で50%以上かつ5MB以上削減できる場合に限り16kHzモノラルのOpus（目標48kbps）に変換します。任意の変換に失敗した場合は原本を使います。節約だけを目的に非可逆圧縮済みの音声を再圧縮することはありません。単体のAACはローカル処理が必要です。
+- GPT Transcribeでは、ローカル処理後の音声が約12分以内で容量上限に収まれば一括で送り、それを超える場合は約5分ずつに分割します。この時間はプラグイン側の目安です。
 - ローカル処理したチャンクでは、現在のObsidianランタイムが対応している場合、音声専用WebMコンテナのWebCodecs Opusを使用します。機能検出、エンコード、コンテナ作成に失敗した場合は、APIリクエスト前に16 kHzモノラルWAVへフォールバックします
+- 長い録音をローカルで分割する場合、GPT Transcribeでは最大2チャンクを同時に処理し、録音順に結合します。料金の見積もりには、境界ごとに重ねて送る約30秒の音声も含みます。音声区間の検出により、実際の送信時間は変わることがあります。
 - 時間範囲を選択した場合、その処理範囲だけをアップロード用チャンクへエンコードし、元ファイル全体を範囲指定リクエストへ添付することはありません
 - このプラグインによるテレメトリーや使用データの収集はありません
 - 完了した文字起こしノートはローカルのVaultに保存します。プラグインデータに保持するのは、上記の件数制限付き履歴項目（短いプレビューを含む）だけです
@@ -408,6 +410,6 @@ GitHub、OpenAIドキュメント、Buy Me a Coffeeへのリンクは、ドキ�
 
 ### Transcription rate-limit recovery / 文字起こしのレート制限対応
 
-Temporary HTTP 429 errors are retried at most twice, with at most 60 seconds of automatic waiting per call. Server `Retry-After` delays also apply to following chunks. Quota/billing errors, local timeouts, network errors and HTTP 408/5xx are not automatically resubmitted; a failed chunk may leave a partial transcript.
+Temporary HTTP 429 errors are retried at most twice, with at most 60 seconds of automatic waiting per call. Server `retry-after-ms` and `Retry-After` delays also apply to following chunks. Quota/billing errors, local timeouts, network errors and HTTP 408/5xx are not automatically resubmitted; a failed chunk may leave a partial transcript.
 
-一時的な HTTP 429 エラーは最大2回、1回の呼び出しにつき合計60秒以内の待機で再試行します。サーバーの `Retry-After` は後続チャンクにも適用します。残高・利用枠不足、ローカルタイムアウト、通信障害、HTTP 408/5xx は自動再送しないため、一部の文字起こしが未完了になる場合があります。
+一時的な HTTP 429 エラーは最大2回、1回の呼び出しにつき合計60秒以内の待機で再試行します。サーバーの `retry-after-ms` と `Retry-After` は後続チャンクにも適用します。残高・利用枠不足、ローカルタイムアウト、通信障害、HTTP 408/5xx は自動再送しないため、一部の文字起こしが未完了になる場合があります。

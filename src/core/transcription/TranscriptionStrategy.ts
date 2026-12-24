@@ -16,6 +16,7 @@ export interface TranscriptionExecutionResult {
 	text: string;
 	segments?: Array<{ text: string; start: number; end: number; }>;
 	partial?: boolean;
+	successfulChunks?: number;
 	error?: string;
 }
 
@@ -128,21 +129,7 @@ export abstract class TranscriptionStrategy {
 				// Merge results
 				const mergedText = await this.mergeResults(results);
 
-				// Collect all segments if available
-				let allSegments: Array<{ text: string; start: number; end: number; }> | undefined;
-				if (options.timestamps) {
-					const validResults = results.filter(r => r.success && r.segments);
-					if (validResults.length > 0) {
-						allSegments = [];
-						for (const result of validResults) {
-							if (result.segments) {
-								allSegments.push(...result.segments);
-							}
-						}
-						// Sort by start time
-						allSegments.sort((a, b) => a.start - b.start);
-					}
-				}
+				const allSegments = options.timestamps ? this.collectSegments(results) : undefined;
 
 				// Report completion or partial completion
 				const successfulResults = results.filter(r => r.success);
@@ -165,6 +152,7 @@ export abstract class TranscriptionStrategy {
 
 				if (isPartial) {
 					result.partial = true;
+					result.successfulChunks = successfulResults.length;
 					const processedCount = successfulResults.length.toString();
 					const totalCount = chunks.length.toString();
 					const partialHeader = t('modal.transcription.partialResult');
@@ -199,7 +187,12 @@ export abstract class TranscriptionStrategy {
 					return {
 						text: fallbackText,
 						partial: true,
-						error: `${t('modal.transcription.partialFailedChunks', { chunks: successfulResults.length.toString() })} ${(mergeError as Error).message}`
+						successfulChunks: successfulResults.length,
+						error: t('modal.transcription.partialError', {
+							error: (mergeError as Error).message,
+							processed: successfulResults.length.toString(),
+							total: chunks.length.toString()
+						})
 					};
 				}
 				throw mergeError;
@@ -211,6 +204,7 @@ export abstract class TranscriptionStrategy {
 				return {
 					text: `${t('modal.transcription.partialResult')}\n\n${t('modal.transcription.partialNoChunks')}`,
 					partial: true,
+					successfulChunks: 0,
 					error: t('modal.transcription.partialNoChunks')
 				};
 			}
@@ -267,7 +261,7 @@ export abstract class TranscriptionStrategy {
 			const errorMessage = error instanceof Error ? error.message : t('errors.general');
 			return {
 				id: chunk.id,
-				text: t('modal.transcription.chunkFailure', { index: chunk.id.toString(), error: errorMessage }),
+				text: t('modal.transcription.chunkFailure', { index: (chunk.id + 1).toString(), error: errorMessage }),
 				startTime: chunk.startTime,
 				endTime: chunk.endTime,
 				success: false,
@@ -322,6 +316,11 @@ export abstract class TranscriptionStrategy {
 		const remainingChunks = totalChunks - processedChunks;
 
 		return Math.round(averageTimePerChunk * remainingChunks);
+	}
+
+	protected collectSegments(results: TranscriptionResult[]) {
+		return results.flatMap(result => result.success ? result.segments ?? [] : [])
+			.sort((a, b) => a.start - b.start);
 	}
 
 	/**

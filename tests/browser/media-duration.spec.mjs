@@ -9,7 +9,7 @@ test('transcription start screen retains the 0.11.1 user controls', async ({ pag
   await expect(page.getByRole('heading', { name: 'AI transcriber' })).toHaveCount(1);
   const model = page.locator('.model-select');
   await expect(model).toHaveValue('gpt-transcribe');
-  await expect(model.locator('option')).toHaveCount(5);
+  await expect(model.locator('option')).toHaveCount(2);
   await expect(page.locator('.file-name')).toContainText('short.mp4');
   await expect(page.locator('.file-details')).toContainText('Video file');
   await expect(page.locator('.cost-value')).not.toHaveText('--');
@@ -34,11 +34,41 @@ test('transcription start screen retains the 0.11.1 user controls', async ({ pag
   await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toHaveCount(1);
   await expect(page.getByRole('button', { name: 'Start transcription' })).toHaveClass(/mod-cta/);
 
-  await model.selectOption('whisper-1');
-  await expect.poll(async () => page.evaluate(() => window.activeModal.settings.model)).toBe('whisper-1');
+  await model.selectOption('whisper-1-ts');
+  await expect.poll(async () => page.evaluate(() => window.activeModal.settings.model)).toBe('whisper-1-ts');
   expect((await page.evaluate(() => window.activeModal.settings)).language).toBe(state.settings.language);
   expect(await page.evaluate(() => window.activeModal.saveSettings !== null)).toBe(true);
   await page.evaluate(() => window.activeModal.onClose());
+});
+
+test('confirms optional AI processing per file and clears it on cancel or timestamp mode', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => window.openStartScreen('short.mp4', 1000));
+  await page.locator('.processing-options-section input[type="checkbox"]').first().check();
+  const button = page.locator('.processing-options-section .mod-info');
+  await expect(button).toHaveText('Confirm for this file');
+  await button.click();
+  await page.getByRole('button', { name: 'Confirm AI post-processing' }).click();
+  await expect(button).toHaveText('Confirmed for this file');
+  expect(await page.evaluate(() => window.activeModal.metaInfo.rawContent)).toBe('');
+  await button.click();
+  await page.locator('.transcription-meta-modal').getByRole('button', { name: 'Cancel' }).click();
+  expect(await page.evaluate(() => window.activeModal.metaInfo)).toBeNull();
+  await button.click();
+  await page.locator('.transcription-meta-modal textarea').fill('Synthetic context');
+  await page.getByRole('button', { name: 'Confirm AI post-processing' }).click();
+  await page.locator('.model-select').selectOption('whisper-1-ts');
+  await expect(button).toBeDisabled();
+  await page.locator('.model-select').selectOption('gpt-transcribe');
+  await expect(button).toHaveText('Confirm for this file');
+  expect(await page.evaluate(() => window.activeModal.metaInfo)).toBeNull();
+  await page.locator('.ait-enable-time-range').check();
+  const fields = page.locator('.ait-time-field');
+  await fields.nth(2).fill('1');
+  await fields.nth(5).fill('2');
+  await page.getByRole('button', { name: 'Start transcription' }).click();
+  await expect.poll(() => page.evaluate(() => window.startedTranscription))
+    .toEqual({ name: 'short.mp4', start: 1, end: 2 });
 });
 
 for (const [name, seconds] of [
@@ -60,7 +90,7 @@ for (const [name, seconds] of [
       expect(result.reads).toBe(1);
       await expect(page.locator('canvas')).toHaveCount(1);
     }
-    if (name === 'over-two-hours.mp4') expect(result.reads).toBe(1);
+    if (name === 'over-two-hours.mp4') expect(result.reads).toBe(0);
     await page.locator('.ait-enable-time-range').check();
     const fields = page.locator('.ait-time-field');
     await expect(fields.nth(5)).toBeEnabled();
@@ -68,8 +98,36 @@ for (const [name, seconds] of [
     await expect(fields.nth(4)).toHaveValue(String(Math.floor(result.duration % 3600 / 60)));
     await expect(fields.nth(5)).toHaveValue(String(Math.floor(result.duration % 60)));
     await fields.nth(2).fill('1');
-    expect(await page.evaluate(() => window.activeModal.startTimeInput.value)).toBe('0:01');
+    expect(await page.evaluate(() => window.activeModal.getTimeRange().startTime)).toBe(1);
     await page.evaluate(() => window.activeModal.onClose());
+  });
+}
+
+test('selecting the entire recording keeps the original upload eligible', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => window.openStartScreen('fractional.wav', 122478));
+  await page.locator('.ait-enable-time-range').check();
+  await page.getByRole('button', { name: 'Start transcription' }).click();
+  expect(await page.evaluate(() => window.startedTranscription)).toMatchObject({
+    name: 'fractional.wav', start: undefined, end: undefined
+  });
+});
+
+for (const editEnd of [false, true]) {
+  test(`retains fractional media duration unless the end is explicitly edited (${editEnd})`, async ({ page }) => {
+    await page.goto('/');
+    await page.evaluate(() => window.openStartScreen('fractional.wav', 122478));
+    await page.locator('.ait-enable-time-range').check();
+    const fields = page.locator('.ait-time-field');
+    await fields.nth(2).fill('1');
+    if (editEnd) {
+      await fields.nth(5).fill('2');
+      await fields.nth(5).fill('3');
+    }
+    await page.getByRole('button', { name: 'Start transcription' }).click();
+    const range = await page.evaluate(() => window.startedTranscription);
+    expect(range.start).toBe(1);
+    expect(range.end).toBeCloseTo(editEnd ? 3 : 3.825, 3);
   });
 }
 
@@ -157,6 +215,7 @@ test('56-minute audio over 16 MB retains waveform dragging and time-field sync',
   await page.mouse.up();
   await expect(page.locator('.ait-enable-time-range')).toBeChecked();
   const selected = await page.evaluate(() => window.activeModal.waveformSelector.getTimeRange());
+  expect(await page.evaluate(() => window.activeModal.getTimeRange().startTime)).toBe(selected.start);
   expect(selected.start).toBeGreaterThan(700);
   expect(selected.start).toBeLessThan(1000);
   const fields = page.locator('.ait-time-field');
@@ -169,19 +228,80 @@ test('56-minute audio over 16 MB retains waveform dragging and time-field sync',
 });
 
 for (const name of ['over-128mb.mp4', 'long-audio.m4a']) {
-  test(`waveform remains selectable beyond the former budgets: ${name}`, async ({ page }) => {
+  test(`keeps time fields without loading oversized waveforms: ${name}`, async ({ page }) => {
     test.setTimeout(120000);
     await page.goto('/');
     const size = statSync(`tmp/media-browser/fixtures/${name}`).size;
     if (name === 'over-128mb.mp4') expect(size).toBeGreaterThan(128 * 1024 * 1024);
     const result = await page.evaluate(([name, size]) => window.openMedia(name, size), [name, size]);
-    expect(result.reads).toBe(1);
+    expect(result.reads).toBe(0);
     if (name === 'long-audio.m4a') expect(result.duration).toBeGreaterThan(7200);
-    await expect(page.locator('canvas')).toHaveCount(1);
+    await expect(page.locator('canvas')).toHaveCount(0);
     await page.locator('.ait-enable-time-range').check();
     await page.locator('.ait-time-field').nth(2).fill('1');
-    expect(await page.evaluate(() => window.activeModal.waveformSelector.getTimeRange().start)).toBe(1);
+    expect(await page.evaluate(() => window.activeModal.getTimeRange().startTime)).toBe(1);
     await page.evaluate(() => window.activeModal.onClose());
     await expect(page.locator('canvas')).toHaveCount(0);
+  });
+}
+
+test('time fields normalize carried values and the waveform shows only an active range', async ({ page }) => {
+  await page.goto('/');
+  const size = statSync('tmp/media-browser/fixtures/savings.wav').size;
+  await page.evaluate(size => window.openMedia('savings.wav', size), size);
+  await expect(page.locator('canvas')).toHaveCount(1);
+  const active = () => page.evaluate(() => window.activeModal.waveformSelector.selectionActive);
+  expect(await active()).toBe(false);
+  await page.locator('.ait-enable-time-range').check();
+  expect(await active()).toBe(true);
+  const fields = page.locator('.ait-time-field');
+  await fields.nth(2).fill('75');
+  await fields.nth(4).focus();
+  await expect(fields.nth(1)).toHaveValue('1');
+  await expect(fields.nth(2)).toHaveValue('15');
+  expect(await page.evaluate(() => window.activeModal.waveformSelector.getTimeRange().start)).toBe(75);
+  await page.locator('.ait-enable-time-range').uncheck();
+  expect(await active()).toBe(false);
+  expect(await page.evaluate(() => window.activeModal.getTimeRange().startTime)).toBeUndefined();
+  await page.evaluate(() => window.activeModal.onClose());
+});
+
+test('optional compression saves bandwidth without truncating PCM', async ({ page }) => {
+  await page.goto('/');
+  const result = await page.evaluate(() => window.checkUpload('savings.wav', 'optional'));
+  const size = statSync('tmp/media-browser/fixtures/savings.wav').size;
+  expect(result.bytes).toBeLessThanOrEqual(size / 2);
+  expect(size - result.bytes).toBeGreaterThanOrEqual(5_000_000);
+  expect(Math.abs(result.duration - 210)).toBeLessThan(0.04);
+  expect(await page.evaluate(() => window.checkUpload('short.wav', 'optional'))).toBeNull();
+  console.log('PCM savings', { size, ...result });
+});
+
+for (const name of ['short.mp4', 'short.mov', 'large.mp4']) {
+  test('plays the extracted AAC track in Chromium: ' + name, async ({ page }) => {
+    await page.goto('/');
+    const result = await page.evaluate(name => window.checkUpload(name, 'video'), name);
+    expect(result.audioOnly).toBe(true);
+    expect(result.extension).toBe('m4a');
+    expect(result.bytes).toBeLessThan(statSync('tmp/media-browser/fixtures/' + name).size);
+    expect(Math.abs(result.duration - 3)).toBeLessThan(0.1);
+  });
+}
+
+for (const [duration, count] of [[722.2, 1], [1320, 5]]) {
+  test('local encoding covers the full source at ' + duration + ' seconds', async ({ page }) => {
+    test.setTimeout(90000);
+    await page.goto('/');
+    const { ms, results } = await page.evaluate(duration => window.checkUpload(duration + '.wav', 'chunks'), duration);
+    console.log('Local encoding', { duration, ms, results });
+    expect(results).toHaveLength(count);
+    expect(results[0].start).toBe(0);
+    expect(results.at(-1).end).toBeCloseTo(duration, 2);
+    for (const [index, chunk] of results.entries()) {
+      expect(chunk.codec).toBe('opus');
+      expect(chunk.bytes).toBeLessThanOrEqual(25_000_000);
+      expect(Math.abs(chunk.duration - (chunk.end - chunk.start))).toBeLessThan(0.04);
+      if (index) expect(results[index - 1].end - chunk.start).toBeCloseTo(30, 1);
+    }
   });
 }

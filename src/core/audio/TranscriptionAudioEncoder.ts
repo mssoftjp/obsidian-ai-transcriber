@@ -2,13 +2,15 @@ import { isAbortError, throwIfAborted, yieldToEventLoop } from '../utils/Coopera
 
 import { assertRetainedChunkBytesWithinBudget } from './MediaWorkBudget';
 import { encodePcmToWav } from './PcmWavEncoder';
+import { OPUS_BITRATE } from './UploadPolicy';
 import { muxOpusPacketsToWebm } from './WebmOpusMuxer';
 
 import type { OpusPacket } from './WebmOpusMuxer';
 
-const OPUS_BITRATE = 48_000;
 const OPUS_FRAME_DURATION_MICROSECONDS = 20_000;
-const MAX_ENCODER_QUEUE_SIZE = 20;
+// Batch enough frames to avoid a timer wake-up every 400 ms of audio.
+// 128 mono f32 frames at 16 kHz retain 160 KiB of PCM.
+const MAX_ENCODER_QUEUE_SIZE = 128;
 
 export interface TranscriptionAudioEncoding {
 	data: ArrayBuffer;
@@ -61,7 +63,33 @@ export async function supportsWebCodecsOpus(sampleRate: number): Promise<boolean
 	}
 }
 
-async function encodePcmToWebmOpus(
+async function waitForCapacity(encoder: AudioEncoder, signal?: AbortSignal): Promise<void> {
+	throwIfAborted(signal);
+	if (typeof encoder.addEventListener !== 'function') {
+		return yieldToEventLoop(signal);
+	}
+	// Let the codec drain without a competing task loop.
+	await new Promise<void>((resolve, reject) => {
+		const done = () => {
+			window.clearTimeout(timer);
+			encoder.removeEventListener('dequeue', done);
+			signal?.removeEventListener('abort', done);
+			resolve();
+		};
+		// A stalled codec must not block fallback to the source or WAV.
+		const timer = window.setTimeout(() => {
+			if (encoder.encodeQueueSize >= MAX_ENCODER_QUEUE_SIZE) {
+				reject(new Error('Opus encoder stopped draining'));
+			}
+			done();
+		}, 5000);
+		encoder.addEventListener('dequeue', done, { once: true });
+		signal?.addEventListener('abort', done, { once: true });
+	});
+	throwIfAborted(signal);
+}
+
+export async function encodePcmToWebmOpus(
 	pcmData: Float32Array,
 	sampleRate: number,
 	signal?: AbortSignal
@@ -97,8 +125,11 @@ async function encodePcmToWebmOpus(
 		encoder.configure(createEncoderConfig(sampleRate));
 		for (let offset = 0; offset < pcmData.length; offset += frameSampleCount) {
 			throwIfAborted(signal);
-			while (encoder.encodeQueueSize > MAX_ENCODER_QUEUE_SIZE) {
-				await yieldToEventLoop(signal);
+			while (encoder.encodeQueueSize >= MAX_ENCODER_QUEUE_SIZE) {
+				if (encoderError) {
+					throw toError(encoderError);
+				}
+				await waitForCapacity(encoder, signal);
 			}
 
 			const frameData = new Float32Array(frameSampleCount);
@@ -123,8 +154,10 @@ async function encodePcmToWebmOpus(
 		if (encoderError) {
 			throw toError(encoderError);
 		}
-		if (packets.length === 0) {
-			throw new Error('Opus encoder produced no packets');
+		const frames = Math.ceil(pcmData.length / frameSampleCount);
+		// Chromium may emit one additional packet for encoder delay at flush.
+		if (!frames || packets.length < frames || packets.length > frames + 1) {
+			throw new Error('Unexpected Opus packet count');
 		}
 
 		const durationMicroseconds = Math.max(1, Math.round(pcmData.length * 1_000_000 / sampleRate));

@@ -10,7 +10,7 @@ import {
 import { DEFAULT_REQUEST_CONFIG } from '../../../config/openai/index';
 import { getTranscriptionModelProfile } from '../../../config/TranscriptionModelProfiles';
 import { Logger } from '../../../utils/Logger';
-import { ApiClient } from '../ApiClient';
+import { ApiClient, RequestCancelledError } from '../ApiClient';
 
 import { extractTranscriptFromTagWrapper } from './TranscriptTagExtractor';
 
@@ -27,6 +27,7 @@ import type {
 } from '../../../core/transcription/TranscriptionTypes';
 
 interface GPT4oResponse {
+	duration?: number;
 	text: string;
 	languages?: Array<{ code: string }>;
 	// File-transcription models don't provide detailed segments in basic JSON format.
@@ -122,7 +123,7 @@ export class GPT4oClient extends ApiClient {
 				hasCustomPrompt: Boolean(customPrompt)
 			});
 
-			const response = await this.post<GPT4oResponse>(
+			const response = await this.post<GPT4oResponse | null>(
 				'/audio/transcriptions',
 				formData,
 				{},
@@ -138,7 +139,7 @@ export class GPT4oClient extends ApiClient {
 			return this.parseResponse(response, chunk);
 
 		} catch (error) {
-			if (options.signal?.aborted) {
+			if (error instanceof RequestCancelledError || options.signal?.aborted) {
 				throw error;
 			}
 			this.logger.error('OpenAI transcription failed', {
@@ -162,7 +163,9 @@ export class GPT4oClient extends ApiClient {
 		params: GPT4oTranscribeRequestPayload
 	): void {
 		formData.append('model', params.model);
-		formData.append('temperature', String(params.temperature));
+		if (params.temperature !== undefined) {
+			formData.append('temperature', String(params.temperature));
+		}
 		if (params.response_format !== undefined) {
 			formData.append('response_format', params.response_format);
 		}
@@ -187,11 +190,12 @@ export class GPT4oClient extends ApiClient {
 	/**
 	 * Parse an OpenAI file-transcription response
 	 */
-	private parseResponse(response: GPT4oResponse, chunk: AudioChunk): TranscriptionResult {
-		let text = response.text || '';
-
-		const extraction = extractTranscriptFromTagWrapper(text);
-		text = extraction.extractedText;
+	private parseResponse(response: GPT4oResponse | null, chunk: AudioChunk): TranscriptionResult {
+		if (typeof response?.text !== 'string') {
+			throw new Error('Invalid transcription response: expected a text string');
+		}
+		const extraction = extractTranscriptFromTagWrapper(response.text);
+		const text = extraction.extractedText;
 
 		const result: TranscriptionResult = {
 			id: chunk.id,
@@ -201,10 +205,14 @@ export class GPT4oClient extends ApiClient {
 			success: true
 			// File-transcription models don't provide segments in basic JSON format
 		};
+		if (chunk.endTime === 0 && typeof response.duration === 'number' &&
+			Number.isFinite(response.duration) && response.duration > 0) {
+			result.endTime = response.duration;
+		}
 		const detectedLanguage = response.languages?.length === 1
 			? response.languages[0]?.code
 			: undefined;
-		if (detectedLanguage) {
+		if (typeof detectedLanguage === 'string' && detectedLanguage) {
 			result.language = detectedLanguage;
 		}
 

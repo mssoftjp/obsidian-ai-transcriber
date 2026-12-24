@@ -32,7 +32,7 @@ window.openMedia = async (name, size, { failDecode = false, closeImmediately = f
   const pending = modal.loadTimeRangeControls(modal.contentEl.createDiv({ text: 'Loading' }));
   if (closeImmediately) modal.onClose();
   try { await pending; } finally { AudioContext.prototype.decodeAudioData = originalDecode; }
-  return { ...calls, duration: modal.audioDuration, end: modal.endTimeInput?.value };
+  return { ...calls, duration: modal.audioDuration };
 };
 
 window.openStartScreen = async (name, size) => {
@@ -43,7 +43,11 @@ window.openStartScreen = async (name, size) => {
   const transcriber = {
     estimateCost: async () => ({ cost: 0.03, details: { minutes: 5 } }),
     updateSettings: () => { calls.updates++; },
-    transcribe: async () => 'unused'
+    isTranscribing: () => false,
+    transcribe: async (file, start, end) => {
+      window.startedTranscription = { name: file.name, start, end };
+      return '';
+    }
   };
   const file = { name, path: `Media/${name}`, extension: name.split('.').pop(), stat: { size } };
   const modal = new APITranscriptionModal(
@@ -83,5 +87,50 @@ window.decodeMediaRange = async (name, route) => {
   } finally {
     await engine.cleanup();
     await converter.cleanup();
+  }
+};
+
+// Exercise the real browser codecs without making a transcription request.
+window.checkUpload = async (name, route) => {
+  const { optionalOpusUpload } = await import('../../src/infrastructure/audio/OptionalUpload');
+  const { prepareVideoAudio } = await import('../../src/infrastructure/audio/VideoAudio');
+  const { AudioPipeline } = await import('../../src/core/audio/AudioPipeline');
+  const { WebAudioEngine } = await import('../../src/infrastructure/audio/WebAudioEngine');
+  const { WebAudioChunkingService } = await import('../../src/infrastructure/audio/WebAudioChunkingService');
+  const data = await (await fetch('/fixtures/' + name)).arrayBuffer();
+  const extension = name.split('.').pop();
+  const started = performance.now();
+  const context = new AudioContext({ sampleRate: 16000 });
+  const audioConfig = { targetSampleRate: 16000, targetChannels: 1, targetBitDepth: 16, enableVAD: false };
+  const engine = new WebAudioEngine(audioConfig);
+  try {
+    if (route === 'chunks') {
+      const service = new WebAudioChunkingService({ constraints: {
+        maxSizeMB: 25, maxDurationSeconds: 1500, chunkDurationSeconds: 300, recommendedOverlapSeconds: 30
+      }, optimizeBoundaries: true });
+      service.setPreferredChunkDuration(300);
+      const pipeline = new AudioPipeline({ model: 'gpt-transcribe', audioProcessor: engine, audioConfig, chunkingService: service });
+      const { chunks } = await pipeline.process({ data, extension, size: data.byteLength, fileName: name });
+      const ms = performance.now() - started;
+      const results = [];
+      for (const chunk of chunks) {
+        const bytes = chunk.data.byteLength;
+        const decoded = await context.decodeAudioData(chunk.data);
+        results.push({ start: chunk.startTime, end: chunk.endTime, codec: chunk.codec, duration: decoded.duration, bytes });
+      }
+      return { ms, results };
+    }
+    const output = route === 'optional'
+      ? await optionalOpusUpload(data, extension, 'gpt-transcribe')
+      : prepareVideoAudio(data, extension);
+    if (!output) return null;
+    const body = output.data ?? output;
+    const bytes = body.byteLength;
+    const ms = performance.now() - started;
+    const decoded = await context.decodeAudioData(body);
+    return { bytes, ms, duration: decoded.duration, extension: output.extension, audioOnly: output.audioOnly };
+  } finally {
+    await engine.cleanup();
+    await context.close();
   }
 };

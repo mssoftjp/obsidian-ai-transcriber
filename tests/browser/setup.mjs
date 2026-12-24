@@ -23,6 +23,10 @@ export default async function setup() {
   ]) {
     ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100', '-t', '3', '-c:a', codec, `${dir}/short.${extension}`]);
   }
+  ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=16000', '-t', '3.825', '-c:a', 'pcm_s16le', `${dir}/fractional.wav`]);
+  for (const [duration, name] of [[210, 'savings'], [722.2, '722.2'], [1320, '1320']]) {
+    ffmpeg(['-stream_loop', '-1', '-i', dir + '/fractional.wav', '-t', String(duration), '-c:a', 'pcm_s16le', dir + '/' + name + '.wav']);
+  }
   // An ISO BMFF free box makes a valid large video without committing a large fixture.
   for (const name of ['large.mp4', 'large.mov', 'over-128mb.mp4']) {
     const padding = (name === 'over-128mb.mp4' ? 129 : 17) * 1024 * 1024;

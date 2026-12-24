@@ -201,7 +201,9 @@ export class WebAudioEngine extends AudioProcessor {
 		if (audioBuffer.sampleRate !== targetSampleRate) {
 			processedData = this.resample(monoData, audioBuffer.sampleRate, targetSampleRate);
 		} else {
-			processedData = new Float32Array(monoData);
+			// The stereo mix is already owned. Copy a mono view so a selected
+			// range does not retain the full source.
+			processedData = audioBuffer.numberOfChannels > 1 ? monoData : new Float32Array(monoData);
 		}
 
 		return Promise.resolve({

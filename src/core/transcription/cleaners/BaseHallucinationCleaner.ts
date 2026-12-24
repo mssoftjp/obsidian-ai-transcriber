@@ -7,7 +7,7 @@ import { Logger } from '../../../utils/Logger';
 
 import { PatternCompiler, META_BRACKET } from './utils/PatternCompiler';
 import { sliceHeadGraphemes, splitIntoSentences } from './utils/TextSegmentation';
-import { calculateInclusionSimilarity, normalizeForComparison } from './utils/TextSimilarity';
+import { normalizeForComparison } from './utils/TextSimilarity';
 
 import type { DictionaryCorrector } from '../DictionaryCorrector';
 import type { TextCleaner, CleaningResult, CleaningContext } from './interfaces/TextCleaner';
@@ -461,17 +461,7 @@ import type {
 				}
 
 			if (shouldReduce) {
-					// Create regex to match the word with optional punctuation
-					const wordRegex = new RegExp(`${word}[。、]?\\s*`, 'g');
-					const matches = result.match(wordRegex) ?? [];
-					const removeCount = count - keepCount;
-
-				if (matches.length >= removeCount) {
-					// Remove excessive occurrences from the end
-					for (let i = 0; i < removeCount; i++) {
-						result = result.replace(wordRegex, '');
-					}
-				}
+				result = this.limitConsecutiveToken(result, word, keepCount);
 			}
 		}
 
@@ -479,50 +469,42 @@ import type {
 	}
 
 	/**
-	 * Collapse consecutive repeating sentences with similarity detection
+	 * Limit runs of a whitespace-delimited token without touching the same
+	 * characters inside other words or separate utterances.
+	 */
+	private limitConsecutiveToken(text: string, word: string, keepCount: number): string {
+		let runLength = 0;
+		return text.replace(/\S+\s*/g, (token) => {
+			if (token.replace(/[。、！？\s]/g, '') !== word) {
+				runLength = 0;
+				return token;
+			}
+			runLength++;
+			return runLength <= keepCount ? token : '';
+		});
+	}
+
+	/**
+	 * Collapse consecutive repeated sentences, ignoring punctuation and spacing drift
 	 */
 	private collapseRepeatingSentences(text: string, language: string, threshold: number = 5): string {
 		// Split while preserving whitespace/newlines after sentence endings.
 		const sentences = splitIntoSentences(text, language);
 		const result: string[] = [];
-		let previous = '';
-		let count = 0;
+		let run: string[] = [];
+		const flushRun = (): void => {
+			result.push(...(run.length >= threshold ? run.slice(0, 1) : run));
+			run = [];
+		};
 
 		for (const sentence of sentences) {
-			const currentSentence = sentence.trim();
-			const previousSentence = previous.trim();
-
-			// Check for exact match or high similarity (for hallucination detection)
-			if (currentSentence.length > 0 &&
-				(currentSentence === previousSentence || this.isSimilarSentence(currentSentence, previousSentence))) {
-				count++;
-			} else {
-				if (previous !== '') {
-					if (count >= threshold) {
-						// Keep only one instance if repeated threshold+ times
-						result.push(previous);
-					} else {
-						// Keep all instances if below threshold
-						for (let i = 0; i < count; i++) {
-							result.push(previous);
-						}
-					}
-				}
-				previous = sentence;
-				count = 1;
+			const previous = run[0];
+			if (previous !== undefined && !this.isRepeatedSentence(sentence, previous)) {
+				flushRun();
 			}
+			run.push(sentence);
 		}
-
-		// Handle the last group
-		if (previous !== '') {
-			if (count >= threshold) {
-				result.push(previous);
-			} else {
-				for (let i = 0; i < count; i++) {
-					result.push(previous);
-				}
-			}
-		}
+		flushRun();
 
 		let collapsedText = result.join('');
 
@@ -535,23 +517,19 @@ import type {
 	}
 
 	/**
-	 * Check if two sentences are similar enough to be considered repetitive hallucination
-	 * Uses character-level similarity with Japanese-aware processing
+	 * Sentences that differ in even one word or number can carry distinct meaning,
+	 * so only punctuation, spacing, case and kana drift is ignored.
 	 */
-	private isSimilarSentence(sent1: string, sent2: string): boolean {
-		// Skip similarity check for very short sentences (likely natural)
-			const minLength = this.repetitionThresholds.minimumSentenceLengthForSimilarity ?? 6;
+	private isRepeatedSentence(sent1: string, sent2: string): boolean {
+		if (sent1.trim() === sent2.trim()) {
+			return true;
+		}
+		const minLength = this.repetitionThresholds.minimumSentenceLengthForSimilarity ?? 6;
 		if (sent1.length < minLength || sent2.length < minLength) {
 			return false;
 		}
-
 		const norm1 = normalizeForComparison(sent1);
-		const norm2 = normalizeForComparison(sent2);
-
-		const similarity = calculateInclusionSimilarity(norm1, norm2);
-
-		// Consider similar if threshold% or more characters match (configurable threshold)
-		return similarity >= this.repetitionThresholds.similarityThreshold;
+		return norm1.length > 0 && norm1 === normalizeForComparison(sent2);
 	}
 
 	/**
@@ -574,9 +552,14 @@ import type {
 			];
 
 		for (const range of lengthRanges) {
-			const pattern = new RegExp(`(.{${range.min},${range.max}}?)\\1{${range.threshold - 1},}`, 'g');
+			const pattern = new RegExp(`(.{${range.min},${range.max}}?)(?:\\s*\\1){${range.threshold - 1},}`, 'g');
 
 			cleanedText = cleanedText.replace(pattern, (match: string, repeatedUnit: string) => {
+				// Repeated digits are part of a number or code, not a phrase loop.
+				if (/\p{N}/u.test(match) && !/\p{L}/u.test(match)) {
+					return match;
+				}
+
 				// Check if this match segment is an enumeration pattern
 				if (this.repetitionThresholds.enumerationDetection?.enabled &&
 				    this.isEnumerationSegment(match)) {
@@ -604,14 +587,6 @@ import type {
 				return repeatedUnit; // Keep only one instance
 			});
 		}
-
-		// Additional pass for exact duplicates with flexible spacing
-		// This catches patterns with slight variations in whitespace
-		// Use the min/max from configuration to stay consistent
-		const minLength = Math.min(...lengthRanges.map(r => r.min));
-		const maxLength = Math.max(...lengthRanges.map(r => r.max));
-		const flexiblePattern = new RegExp(`(.{${minLength},${maxLength}})\\s*\\1+`, 'g');
-		cleanedText = cleanedText.replace(flexiblePattern, '$1');
 
 		return cleanedText;
 	}
@@ -668,7 +643,6 @@ import type {
 			const sentences = splitIntoSentences(text, language);
 			const headChars = config.headChars;
 			const minRepeatCount = config.minRepeatCount ?? 3;
-			const similarityThreshold = config.similarityThreshold ?? 0.9;
 			const minLength = this.repetitionThresholds.minimumSentenceLengthForSimilarity ?? 6;
 
 			const getFingerprint = (normalized: string): string => sliceHeadGraphemes(normalized, headChars);
@@ -719,7 +693,7 @@ import type {
 				const fingerprintMatches = fp === run.fp;
 				const isComparable = normalized.length >= minLength && run.lastNormalized.length >= minLength;
 				const isSimilar = fingerprintMatches && isComparable
-					? calculateInclusionSimilarity(run.lastNormalized, normalized) >= similarityThreshold
+					? run.lastNormalized === normalized
 					: false;
 
 				if (isSimilar) {

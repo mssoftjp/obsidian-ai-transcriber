@@ -26,6 +26,8 @@ import {
 	getTranscriptionModelProfile
 } from './TranscriptionModelProfiles';
 
+import type { TranscriptionModel } from './TranscriptionModelProfiles';
+
 /**
  * Shared audio-processing parameters selected through a semantic preset.
  */
@@ -309,6 +311,11 @@ export const DEFAULT_TRANSCRIPTION_CONFIG: TranscriptionConfig = {
 
 const logger = Logger.getLogger('ModelProcessingConfig');
 
+/** Model overrides for concurrency, independent of the shared audio presets. */
+const MODEL_MAX_CONCURRENT_CHUNKS: Partial<Record<TranscriptionModel, number>> = {
+	'gpt-transcribe': 2
+};
+
 /**
  * Configuration cache to prevent duplicate fetches
  */
@@ -353,6 +360,7 @@ export function getModelConfig(modelName: string): ModelConfig & {
 	// Create extended config with calculated values
 	const config = {
 		...baseConfig,
+		maxConcurrentChunks: MODEL_MAX_CONCURRENT_CHUNKS[profile.id] ?? baseConfig.maxConcurrentChunks,
 		contextWindowSize: calculatedContextWindowSize,
 		vadChunking: {
 			...baseConfig.vadChunking,

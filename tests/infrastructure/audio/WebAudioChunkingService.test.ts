@@ -25,6 +25,42 @@ describe('WebAudioChunkingService bounded chunk generation', () => {
 		});
 	});
 
+	it('retains the first sample and the final chunk when aligning cuts to pauses', async () => {
+		const service = new WebAudioChunkingService({ ...config, optimizeBoundaries: true });
+		const audio = createAudio(8);
+		audio.pcmData.fill(0.2);
+		audio.pcmData.fill(0, SAMPLE_RATE, 2 * SAMPLE_RATE);
+		audio.pcmData.fill(0, Math.round(3.92 * SAMPLE_RATE), Math.round(4.12 * SAMPLE_RATE));
+		const chunks = await service.createChunks(audio, createStrategy(8));
+		expect(chunks.map(c => [c.startTime, c.endTime])).toEqual([[0, 5.02], [4.02, 8]]);
+	});
+
+	it('aligns both edges of a long overlap and reports the actual duration', async () => {
+		const service = new WebAudioChunkingService({
+			...config,
+			constraints: { ...config.constraints, chunkDurationSeconds: 40, recommendedOverlapSeconds: 12 },
+			optimizeBoundaries: true
+		});
+		const audio = createAudio(50);
+		audio.pcmData.fill(0.2);
+		audio.pcmData.fill(0, 27 * SAMPLE_RATE, 27.5 * SAMPLE_RATE);
+		audio.pcmData.fill(0, 41 * SAMPLE_RATE, 41.5 * SAMPLE_RATE);
+		const chunks = await service.createChunks(audio, {
+			needsChunking: true, totalDuration: 50, totalChunks: 2, overlapDuration: 12, chunkDuration: 40
+		});
+		expect(chunks.map(c => [c.startTime, c.endTime, c.overlapDuration])).toEqual([[0, 41.25, 14], [27.25, 50, 0]]);
+	});
+
+	it('keeps the target in continuous speech, including the last detected start', async () => {
+		const audio = createAudio(8);
+		audio.pcmData.fill(0.2);
+		for (const extra of [{}, { boundaryDetector: () => [4] }]) {
+			const service = new WebAudioChunkingService({ ...config, optimizeBoundaries: true, ...extra });
+			const chunks = await service.createChunks(audio, createStrategy(8));
+			expect(chunks.map(c => [c.startTime, c.endTime])).toEqual([[0, 5], [4, 8]]);
+		}
+	});
+
 	it('yields while generating chunks without copying PCM slices', async () => {
 		const service = new WebAudioChunkingService(config);
 		const sliceSpy = jest.spyOn(Float32Array.prototype, 'slice');

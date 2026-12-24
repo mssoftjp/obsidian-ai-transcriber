@@ -87,9 +87,7 @@ export const CRYPTO_CONSTANTS = {
 export const API_ENDPOINTS = {
 	OPENAI: {
 		BASE_URL: 'https://api.openai.com/v1',
-		TRANSCRIPTIONS: '/audio/transcriptions',
-		TRANSLATIONS: '/audio/translations',
-		CHAT_COMPLETIONS: '/chat/completions'
+		TRANSCRIPTIONS: '/audio/transcriptions'
 	}
 } as const;
 
@@ -124,7 +122,7 @@ export const UI_CONSTANTS = {
  */
 export const APP_LIMITS = {
 	/** 大きなファイルの警告サイズ (MB) */
-	LARGE_FILE_WARNING_SIZE_MB: 500
+	LARGE_FILE_WARNING_SIZE_MB: 100
 } as const;
 
 /**

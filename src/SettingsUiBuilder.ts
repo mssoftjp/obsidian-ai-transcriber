@@ -2,7 +2,7 @@ import { Setting, Notice, Platform, ButtonComponent, FileSystemAdapter, TFile } 
 
 import { MODEL_OPTIONS, getModelOption } from './config/ModelOptions';
 import {
-	TRANSCRIPTION_MODEL_PROFILES,
+	SELECTABLE_TRANSCRIPTION_MODEL_PROFILES,
 	getTranscriptionModelProfile
 } from './config/TranscriptionModelProfiles';
 import { t } from './i18n';
@@ -132,6 +132,22 @@ export class SettingsUIBuilder {
 					await saveSettings();
 				});
 			});
+	}
+
+	static configureSaveUploadDataSetting(
+		setting: Setting,
+		settings: APITranscriptionSettings,
+		saveSettings: () => Promise<void>
+	): void {
+		setting
+			.setName(t('settings.saveUploadData.name'))
+			.setDesc(t('settings.saveUploadData.desc'))
+			.addToggle(toggle => toggle
+				.setValue(settings.saveUploadData ?? false)
+				.onChange(async value => {
+					settings.saveUploadData = value;
+					await saveSettings();
+				}));
 	}
 
 	static configureVadModeSetting(
@@ -309,11 +325,8 @@ export class SettingsUIBuilder {
 			text: t('settings.model.comparison')
 		});
 		const list = comparison.createEl('ul');
-		TRANSCRIPTION_MODEL_PROFILES.forEach((profile) => {
+		SELECTABLE_TRANSCRIPTION_MODEL_PROFILES.forEach((profile) => {
 			const modelComparison = profile.ui.comparison;
-			if (!modelComparison) {
-				return;
-			}
 			list.createEl('li', {
 				text: `${t(modelComparison.nameKey)}: ${t(modelComparison.descriptionKey)}`
 			});

@@ -25,6 +25,16 @@ describe('ModelProcessingConfig', () => {
 		});
 	});
 
+	it('parallelizes only gpt-transcribe without changing shared chunking', () => {
+		expect(getModelConfig('gpt-transcribe')).toMatchObject({
+			maxConcurrentChunks: 2,
+			chunkDurationSeconds: 300,
+			vadChunking: { overlapDurationSeconds: 30 }
+		});
+		expect(getModelConfig('gpt-4o-transcribe').maxConcurrentChunks).toBe(1);
+		expect(getModelConfig('gpt-4o-mini-transcribe').maxConcurrentChunks).toBe(1);
+	});
+
 	it('preserves economy and Whisper processing presets', () => {
 		expect(getModelConfig('gpt-4o-mini-transcribe')).toMatchObject({
 			chunkDurationSeconds: 240,

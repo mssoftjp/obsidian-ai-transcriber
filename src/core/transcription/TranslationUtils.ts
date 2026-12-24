@@ -5,6 +5,9 @@
 
 import { estimateTokenCount as tokenEstimateTokenCount, estimateCharCount } from '../../config/TokenConstants';
 
+// Advisory metadata for external consumers. No translation request is made here.
+const DEFAULT_TRANSLATION_MODEL = 'gpt-6-luna';
+
 export interface TranslationChunk {
 	text: string;
 	index: number;
@@ -20,6 +23,7 @@ export interface ChunkingOptions {
 	preserveParagraphs?: boolean;
 	preserveSentences?: boolean;
 	overlapSize?: number;
+	language?: string;
 }
 
 /**
@@ -34,11 +38,14 @@ export function getRecommendedTranslationChunks(
 		maxTokens = 3000,
 		preserveParagraphs = true,
 		preserveSentences = true,
-		overlapSize = 100
+		overlapSize = 0,
+		language = 'auto'
 	} = options;
 
-	// Use 'auto' language for mixed content estimation
-	const estimatedTokens = tokenEstimateTokenCount(text, 'auto');
+	if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || !Number.isSafeInteger(overlapSize) || overlapSize < 0) {
+		throw new RangeError('Invalid translation chunk limits');
+	}
+	const estimatedTokens = tokenEstimateTokenCount(text, language);
 
 	// If text is small enough, return as single chunk
 	if (estimatedTokens <= maxTokens) {
@@ -52,12 +59,19 @@ export function getRecommendedTranslationChunks(
 
 	const chunks: TranslationChunk[] = [];
 	let currentPosition = 0;
+	const splitsPair = (index: number) => {
+		const previous = text.charCodeAt(index - 1);
+		const next = text.charCodeAt(index);
+		return previous >= 0xd800 && previous <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
+	};
 
 	while (currentPosition < text.length) {
-		// Convert tokens back to chars using 'auto' language
-		const targetChunkSize = estimateCharCount(maxTokens, 'auto');
+		const targetChunkSize = estimateCharCount(maxTokens, language);
 
 		let chunkEnd = Math.min(currentPosition + targetChunkSize, text.length);
+		if (splitsPair(chunkEnd)) {
+			chunkEnd += chunkEnd === currentPosition + 1 ? 1 : -1;
+		}
 		let chunkText = text.slice(currentPosition, chunkEnd);
 
 		// If not at the end and we want to preserve boundaries
@@ -78,8 +92,8 @@ export function getRecommendedTranslationChunks(
 				let match;
 
 				while ((match = sentenceEnders.exec(chunkText)) !== null) {
-					if (match.index > targetChunkSize * 0.7) {
-						break;
+					if (match.index < targetChunkSize * 0.7) {
+						continue;
 					}
 					lastSentence = match.index + match[0].length;
 				}
@@ -95,20 +109,18 @@ export function getRecommendedTranslationChunks(
 		chunks.push({
 			text: chunkText.trim(),
 			index: chunks.length,
-			estimatedTokens: Math.ceil(chunkText.length / 4),
+			estimatedTokens: tokenEstimateTokenCount(chunkText, language),
 			boundaries: {
 				start: currentPosition,
 				end: chunkEnd
 			}
 		});
 
-		// Move to next position with overlap if specified
-		currentPosition = Math.max(chunkEnd - overlapSize, chunkEnd);
-
-		// Ensure we don't get stuck in infinite loop
-		if (currentPosition >= text.length) {
+		if (chunkEnd >= text.length) {
 			break;
 		}
+		const next = chunkEnd - overlapSize;
+		currentPosition = next > currentPosition ? next + (splitsPair(next) ? 1 : 0) : chunkEnd;
 	}
 
 	return chunks;
@@ -139,14 +151,12 @@ export function needsChunking(
  */
 export function getOptimalChunkSize(
 	_totalLength: number,
-	targetModel = 'gpt-4o-mini',
+	targetModel = DEFAULT_TRANSLATION_MODEL,
 	language = 'auto'
 ): number {
 	// Model-specific token limits (conservative estimates)
 	const modelLimits: Record<string, number> = {
-		'gpt-4o-mini': 3000,
-		'gpt-4o': 4000,
-		'gpt-3.5-turbo': 2500,
+		[DEFAULT_TRANSLATION_MODEL]: 3000,
 		'claude-3-haiku': 3500,
 		'claude-3-sonnet': 4000,
 		'gemini-pro': 3000
@@ -194,6 +204,7 @@ export function createTranslationMetadata(
 	targetModel?: string
 ) {
 	const chunks = getRecommendedTranslationChunks(originalText, {
+		language,
 		maxTokens: getOptimalChunkSize(originalText.length, targetModel, language)
 	});
 
@@ -204,7 +215,7 @@ export function createTranslationMetadata(
 		needsChunking: chunks.length > 1,
 		optimalChunkSize: getOptimalChunkSize(originalText.length, targetModel, language),
 		language,
-		targetModel: targetModel || 'gpt-4o-mini',
+		targetModel: targetModel || DEFAULT_TRANSLATION_MODEL,
 		chunks: chunks.map(chunk => ({
 			index: chunk.index,
 			length: chunk.text.length,

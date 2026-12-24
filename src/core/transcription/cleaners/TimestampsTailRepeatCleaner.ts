@@ -1,6 +1,6 @@
 import { Logger } from '../../../utils/Logger';
 
-import { areSimilarNormalizedText, normalizeForComparison } from './utils/TextSimilarity';
+import { normalizeForComparison } from './utils/TextSimilarity';
 
 import type { TextCleaner, CleaningResult, CleaningContext } from './interfaces/TextCleaner';
 
@@ -8,7 +8,8 @@ export interface TimestampsTailRepeatConfig {
 	enabled: boolean;
 	maxTailBlocks: number;
 	minRepeatCount: number;
-	similarityThreshold: number;
+	/** @deprecated Ignored: repeats must match exactly after normalization. */
+	similarityThreshold?: number;
 	maxUnitBlocks: number;
 	minTimestampedRatio: number;
 }
@@ -17,7 +18,6 @@ const DEFAULT_CONFIG: TimestampsTailRepeatConfig = {
 	enabled: true,
 	maxTailBlocks: 30,
 	minRepeatCount: 3,
-	similarityThreshold: 0.9,
 	maxUnitBlocks: 6,
 	minTimestampedRatio: 0.7
 };
@@ -171,7 +171,7 @@ export class TimestampsTailRepeatCleaner implements TextCleaner {
 				break;
 			}
 			const candidate = normalizedTail.slice(nextStart, nextStart + unit);
-			if (!this.areBlocksSimilar(candidate, pattern, this.config.similarityThreshold)) {
+			if (!this.areBlocksEqual(candidate, pattern)) {
 				break;
 			}
 			repeats++;
@@ -180,18 +180,9 @@ export class TimestampsTailRepeatCleaner implements TextCleaner {
 		return repeats;
 	}
 
-	private areBlocksSimilar(a: string[], b: string[], threshold: number): boolean {
-		if (a.length !== b.length) {
-			return false;
-		}
-		for (let i = 0; i < a.length; i++) {
-			const left = a[i] ?? '';
-			const right = b[i] ?? '';
-			if (!areSimilarNormalizedText(left, right, threshold)) {
-				return false;
-			}
-		}
-		return true;
+	/** Different wording or numbers are distinct speech, even when most characters match. */
+	private areBlocksEqual(a: string[], b: string[]): boolean {
+		return a.length === b.length && a.every((item, index) => item === b[index]);
 	}
 
 	private normalizeNewlines(text: string): string {

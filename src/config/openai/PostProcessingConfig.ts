@@ -3,10 +3,11 @@
  * Used for applying meta information to improve transcription accuracy
  */
 
+import { LanguageDetector } from '../../core/utils/LanguageDetector';
 import { replacePromptParams } from '../../i18n/promptHelpers';
 import { estimateTokenCount as tokenEstimateTokenCount } from '../TokenConstants';
 
-import type { OpenAIChatRequest } from '../../infrastructure/api/openai/OpenAIChatTypes';
+import type { ResponsesRequest } from '../../infrastructure/api/openai/OpenAIResponsesTypes';
 
 export interface PostProcessingConfig {
 	endpoint: string;
@@ -49,9 +50,12 @@ export interface PostProcessingConfig {
 	};
 }
 
+// Responses counts reasoning and visible output against the same budget.
+const REASONING_HEADROOM = 2048;
+
 export const POST_PROCESSING_CONFIG: PostProcessingConfig = {
-	endpoint: '/v1/chat/completions',
-	model: 'gpt-5-mini-2025-08-07',
+	endpoint: '/v1/responses',
+	model: 'gpt-6.1-terra',
 
 	defaults: {
 		maxTokens: 500
@@ -333,7 +337,7 @@ function getPrompt(
 export function buildPostProcessingMetaRequest(
 	metaInfo: string,
 	language: string = 'ja'
-): OpenAIChatRequest {
+): ResponsesRequest {
 
 	// Use prompts from config directly instead of i18n
 	const systemPrompt = getPrompt(POST_PROCESSING_CONFIG.prompts.metaReduction.system, language);
@@ -349,19 +353,12 @@ export function buildPostProcessingMetaRequest(
 
 	return {
 		model: POST_PROCESSING_CONFIG.model,
-		messages: [
-			{
-				role: 'system',
-				content: systemPrompt
-			},
-			{
-				role: 'user',
-				content: prompt
-			}
-		],
-		max_completion_tokens: POST_PROCESSING_CONFIG.defaults.maxTokens,
-		reasoning_effort: 'minimal',
-		response_format: { type: 'json_object' }
+		instructions: systemPrompt,
+		input: prompt,
+		store: false,
+		reasoning: { effort: 'low' },
+		max_output_tokens: POST_PROCESSING_CONFIG.defaults.maxTokens + REASONING_HEADROOM,
+		text: { format: { type: 'json_object' } }
 	};
 }
 
@@ -374,7 +371,7 @@ export function buildPostProcessingRequest(
 	keywords: string[],
 	language: string = 'ja',
 	contextualGuidance: string = ''
-): OpenAIChatRequest {
+): ResponsesRequest {
 
 	// Use prompts from config directly instead of i18n
 	const systemPrompt = getPrompt(POST_PROCESSING_CONFIG.prompts.postProcessing.system, language);
@@ -392,21 +389,18 @@ export function buildPostProcessingRequest(
 
 
 	// 言語別の安全な出力トークン上限を計算
-	const safeMaxTokens = calculateSafeMaxTokens(transcription, language);
+	// Keep multilingual instructions but budget for the script of this segment.
+	const safeMaxTokens = language === 'auto'
+		? Math.max(calculateSafeMaxTokens(transcription, 'auto'),
+			calculateSafeMaxTokens(transcription, LanguageDetector.detectLanguage(transcription)))
+		: calculateSafeMaxTokens(transcription, language);
 	return {
 		model: POST_PROCESSING_CONFIG.model,
-		messages: [
-			{
-				role: 'system',
-				content: systemPrompt
-			},
-			{
-				role: 'user',
-				content: prompt
-			}
-		],
-		max_completion_tokens: safeMaxTokens,
-		reasoning_effort: 'minimal'
+		instructions: systemPrompt,
+		input: prompt,
+		store: false,
+		reasoning: { effort: 'low' },
+		max_output_tokens: safeMaxTokens
 	};
 }
 
@@ -452,7 +446,7 @@ export function calculateSafeMaxTokens(text: string, language: string = 'ja'): n
 
 	// 最低保証と計算値の大きい方を採用し、上限でキャップ
 	return Math.min(
-		Math.max(requiredTokens, minTokens),
+		Math.max(requiredTokens, minTokens) + REASONING_HEADROOM,
 		POST_PROCESSING_CONFIG.limitations.maxOutputTokens
 	);
 }

@@ -22,6 +22,9 @@ function formatParamValue(value: unknown): string {
 	}
 }
 
+// Match template identifiers only. JSON examples and inserted text are literal.
+const PLACEHOLDER = /\{([a-zA-Z_]\w*)(?::([^{}]*))?\}/g;
+
 /**
  * Replace parameters in a prompt template
  * Supports both single value and object parameter replacement
@@ -34,26 +37,14 @@ export function replacePromptParams(
 	template: string,
 	params: Record<string, unknown> | string
 ): string {
-	if (typeof params === 'string') {
-		// Simple replacement for single parameter
-		return template.replace(/{[^}]+}/g, params);
-	}
-
-	// Object-based replacement
-	let result = template;
-	for (const [key, value] of Object.entries(params)) {
-		// Support both {key} and {key:default} patterns
-		const regex = new RegExp(`\\{${key}(?::[^}]*)?\\}`, 'g');
-		result = result.replace(regex, formatParamValue(value));
-	}
-
-	// Handle any remaining placeholders with defaults
-	result = result.replace(/{([^:}]+):([^}]*)}/g, '$2');
-
-	// Remove any unmatched placeholders
-	result = result.replace(/{[^}]+}/g, '');
-
-	return result;
+	return template.replace(PLACEHOLDER, (_match, key: string, fallback: string | undefined) => {
+		if (typeof params === 'string') {
+			return params;
+		}
+		return Object.prototype.hasOwnProperty.call(params, key)
+			? formatParamValue(params[key])
+			: fallback ?? '';
+	});
 }
 
 /**
@@ -139,19 +130,16 @@ export function validatePromptParams(
 	params: Record<string, unknown>
 ): string[] {
 	const requiredParams = new Set<string>();
-	const paramRegex = /{([^:}]+)(?::[^}]*)?}/g;
-
-	let match;
-	while ((match = paramRegex.exec(template)) !== null) {
+	for (const match of template.matchAll(PLACEHOLDER)) {
 		const key = match[1];
-		if (key) {
+		if (key && match[2] === undefined) {
 			requiredParams.add(key);
 		}
 	}
 
 	const missingParams: string[] = [];
 	for (const param of requiredParams) {
-		if (!(param in params)) {
+		if (!Object.prototype.hasOwnProperty.call(params, param)) {
 			missingParams.push(param);
 		}
 	}

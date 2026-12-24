@@ -392,8 +392,7 @@ export abstract class TranscriptionService {
 
 				cleaners.push(new TimestampsTailRepeatCleaner({
 					enabled: strategy.tailRepeat?.enabled ?? true,
-					minRepeatCount: strategy.tailRepeat?.minRepeatCount ?? 3,
-					similarityThreshold: strategy.tailRepeat?.similarityThreshold ?? 0.9
+					minRepeatCount: strategy.tailRepeat?.minRepeatCount ?? 3
 				}));
 
 				cleaners.push(new TailRepeatCleaner(strategy.tailRepeat));

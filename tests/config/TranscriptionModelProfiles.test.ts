@@ -1,5 +1,5 @@
 import { DEFAULT_API_SETTINGS } from '../../src/ApiSettings';
-import { MODEL_OPTIONS } from '../../src/config/ModelOptions';
+import { MODEL_OPTIONS, getModelOption } from '../../src/config/ModelOptions';
 import {
 	DEFAULT_TRANSCRIPTION_MODEL,
 	TRANSCRIPTION_MODEL_PROFILES,
@@ -72,9 +72,11 @@ describe('TranscriptionModelProfiles', () => {
 			.toThrow(/Available models: gpt-transcribe, gpt-4o-transcribe/);
 	});
 
-	it('derives compatibility model lists and workflow helpers from the profiles', () => {
-		expect(MODEL_OPTIONS.map(option => option.value)).toEqual(expectedIds);
-		expect(getAvailableModels().map(model => model.id)).toEqual(expectedIds);
+	it('derives selectable model lists and workflow helpers from the profiles', () => {
+		const selectableIds = ['gpt-transcribe', 'whisper-1-ts'];
+		expect(MODEL_OPTIONS.map(option => option.value)).toEqual(selectableIds);
+		expect(getAvailableModels().map(model => model.id)).toEqual(selectableIds);
+		expect(getModelOption('whisper-1')).toBeUndefined();
 		expect(getOpenAIModelConfig('gpt-transcribe')).toEqual({
 			type: 'gpt4o-transcribe',
 			module: 'gpt4o-transcribe.config'

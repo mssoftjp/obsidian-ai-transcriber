@@ -5,19 +5,22 @@
 
 import { Notice } from 'obsidian';
 
-import { AUDIO_CONSTANTS, SUPPORTED_FORMATS } from '../config/constants';
+import { AUDIO_CONSTANTS, FileTypeUtils, SUPPORTED_FORMATS } from '../config/constants';
 import { getModelConfig, getTranscriptionConfig, logAllModelConfigs } from '../config/ModelProcessingConfig';
 import { getTranscriptionModelProfile } from '../config/TranscriptionModelProfiles';
 import { AudioPipeline } from '../core/audio/AudioPipeline';
 import { AudioDecodingError } from '../core/audio/AudioPreparationError';
-import { assertEncodedMediaWithinBudget } from '../core/audio/MediaWorkBudget';
+import { assertDecodedMediaWithinBudget, assertEncodedMediaWithinBudget, CLIENT_MEDIA_BUDGET, MediaWorkBudgetError } from '../core/audio/MediaWorkBudget';
+import { losslessDuration } from '../core/audio/UploadPolicy';
 import { DictionaryCorrector } from '../core/transcription/DictionaryCorrector';
 import { canFallBackToOriginalDirectUpload, createTranscriptionJobPlan } from '../core/transcription/TranscriptionJobPlan';
 import { isAbortError } from '../core/utils/CooperativeTask';
 import { SimpleProgressCalculator } from '../core/utils/SimpleProgressCalculator';
 import { t } from '../i18n';
 import { FallbackEngine } from '../infrastructure/audio/FallbackEngine';
+import { optionalOpusUpload } from '../infrastructure/audio/OptionalUpload';
 import { VADChunkingService } from '../infrastructure/audio/VADChunkingService';
+import { prepareUploadSource } from '../infrastructure/audio/VideoAudio';
 import { WebAudioChunkingService } from '../infrastructure/audio/WebAudioChunkingService';
 import { WebAudioEngine } from '../infrastructure/audio/WebAudioEngine';
 import { SafeStorageService } from '../infrastructure/storage/SafeStorageService';
@@ -33,7 +36,7 @@ import { WhisperTranscriptionStrategy } from './strategies/WhisperTranscriptionS
 import { TranscriptionWorkflow } from './workflows/TranscriptionWorkflow';
 
 import type { APITranscriptionSettings, DictionaryEntry, UserDictionary, VADMode } from '../ApiSettings';
-import type { AudioProcessingConfig } from '../core/audio/AudioTypes';
+import type { AudioProcessingConfig, ProcessedAudio } from '../core/audio/AudioTypes';
 import type { ChunkingService } from '../core/chunking/ChunkingService';
 import type { ChunkingConfig } from '../core/chunking/ChunkingTypes';
 import type { DictionaryEntry as CorrectionDictionaryEntry } from '../core/transcription/DictionaryCorrector';
@@ -41,6 +44,7 @@ import type { TranscriptionService } from '../core/transcription/TranscriptionSe
 import type { TranscriptionStrategy } from '../core/transcription/TranscriptionStrategy';
 import type { TranscriptionOptions, TranscriptionOutcome, TranscriptionProgress } from '../core/transcription/TranscriptionTypes';
 import type { ProgressTracker } from '../ui/ProgressTracker';
+import type { SourceTime } from '../vad/SpeechTimeline';
 import type { WorkflowOptions, WorkflowResult } from './workflows/TranscriptionWorkflow';
 import type { App, TFile } from 'obsidian';
 
@@ -73,7 +77,8 @@ export class TranscriptionController {
 		audioFile: TFile,
 		startTime?: number,
 		endTime?: number,
-		abortSignal?: AbortSignal
+		abortSignal?: AbortSignal,
+		mediaDurationSeconds?: number
 	): Promise<string | TranscriptionOutcome> {
 		this.logger.info('Starting transcription', {
 			file: audioFile.name,
@@ -94,10 +99,7 @@ export class TranscriptionController {
 				...(startTime !== undefined ? { startTime } : {}),
 				...(endTime !== undefined ? { endTime } : {})
 			};
-			let jobPlan = createTranscriptionJobPlan(planInput);
-			if (jobPlan.mode === 'client') {
-				assertEncodedMediaWithinBudget(audioFile.stat.size);
-			}
+			assertEncodedMediaWithinBudget(audioFile.stat.size);
 			if (abortSignal?.aborted) {
 				throw new DOMException('Transcription cancelled', 'AbortError');
 			}
@@ -108,14 +110,23 @@ export class TranscriptionController {
 			if (audioBuffer.byteLength === 0) {
 				throw new AudioDecodingError('The selected audio file is empty.');
 			}
+			assertEncodedMediaWithinBudget(audioBuffer.byteLength);
+			if (abortSignal?.aborted) {
+				throw new DOMException('Transcription cancelled', 'AbortError');
+			}
+			const originalExtension = audioFile.extension.toLowerCase();
+			const prepared = prepareUploadSource(audioBuffer, originalExtension);
+			const extension = prepared.audioOnly ? prepared.extension : originalExtension;
+			if (prepared.audioOnly) {
+				audioBuffer = prepared.data;
+			}
 			const actualPlanInput = {
 				...planInput,
+				extension,
+				audioOnly: prepared.audioOnly,
 				fileSizeBytes: audioBuffer.byteLength
 			};
-			jobPlan = createTranscriptionJobPlan(actualPlanInput);
-			if (jobPlan.mode === 'client') {
-				assertEncodedMediaWithinBudget(audioBuffer.byteLength);
-			}
+			const jobPlan = createTranscriptionJobPlan(actualPlanInput);
 			timings['fileLoad'] = performance.now() - loadStart;
 			this.logger.debug('Audio file loaded', {
 				size: `${(audioBuffer.byteLength / 1024 / 1024).toFixed(2)}MB`,
@@ -123,44 +134,62 @@ export class TranscriptionController {
 			});
 
 			if (jobPlan.mode === 'direct') {
+				const compressed = this.settings.saveUploadData === true
+					? await optionalOpusUpload(audioBuffer, extension, this.settings.model, abortSignal)
+					: undefined;
 				return await this.transcribeDirectFile(
-					audioFile,
-					audioBuffer,
-					abortSignal
+					audioFile, compressed ?? audioBuffer, abortSignal, compressed ? 'webm' : extension
 				);
 			}
 			const canUseOriginalFallback = canFallBackToOriginalDirectUpload(actualPlanInput);
+			// A movie's duration may include video-only time. Use its audio track's
+			// decoded length instead. Header checks here are a lower bound on memory.
+			const duration = losslessDuration(audioBuffer, extension) ??
+				(!FileTypeUtils.isVideoFile(originalExtension) ? mediaDurationSeconds : undefined);
+			if (duration && Number.isFinite(duration) && duration > 0) {
+				if (duration > CLIENT_MEDIA_BUDGET.maxDurationSeconds) {
+					throw new MediaWorkBudgetError('Media exceeds the client-processing duration limit');
+				}
+				const selected = Math.min(endTime ?? duration, duration) - Math.max(0, startTime ?? 0);
+				if (selected > 0) {
+					assertDecodedMediaWithinBudget(audioBuffer.byteLength, {
+						duration, sampleRate: 16000, length: Math.ceil(duration * 16000), numberOfChannels: 1
+					}, 16000, { workingDurationSeconds: selected });
+				}
+			}
 
 			// Initialize components
 			await this.initialize();
 
-			// Apply VAD preprocessing (always enabled)
+			// Keep the original recording clock even when preprocessing removes silence.
+			let sourceTime: SourceTime = time => time + Math.max(0, startTime ?? 0);
 			let vadApplied = false;
-				if (this.vadPreprocessor) {
-					try {
-						const vadStart = performance.now();
-						// const originalSize = audioBuffer.byteLength; // Removed: unused variable
-						// VADPreprocessor.processFile returns ArrayBuffer (processed audio)
-						const processedBuffer = await this.vadPreprocessor.processFile(
-							audioFile,
-							startTime,
-							endTime,
-							{
-								sourceBuffer: audioBuffer,
-								...(abortSignal ? { signal: abortSignal } : {})
-							}
-						);
-						timings['vadProcessing'] = performance.now() - vadStart;
-
-						// The preprocessor returns the original buffer object when it did not
-						// apply VAD or a selected range.
-						if (processedBuffer !== audioBuffer) {
-							audioBuffer = processedBuffer;
-							vadApplied = true;
-						// Note: Detailed statistics are logged inside VADPreprocessor
-					} else {
-						// VAD processing didn't modify the audio, use original
-					}
+			let processedAudio: ProcessedAudio | undefined;
+			if (this.vadPreprocessor) {
+				try {
+					const vadStart = performance.now();
+					const processedBuffer = await this.vadPreprocessor.processFile(
+						audioFile,
+						startTime,
+						endTime,
+						{
+							sourceBuffer: audioBuffer,
+							reusePcm: true,
+							preserveUnchanged: canUseOriginalFallback,
+							onProcessedAudio: (audio: ProcessedAudio) => {
+								processedAudio = audio;
+							},
+							...(getTranscriptionModelProfile(this.settings.model).capabilities.timestamps
+								? { onTimeline: (map: SourceTime) => {
+									sourceTime = map;
+								} }
+								: {}),
+							...(abortSignal ? { signal: abortSignal } : {})
+						}
+					);
+					timings['vadProcessing'] = performance.now() - vadStart;
+					vadApplied = processedAudio !== undefined || processedBuffer !== audioBuffer;
+					audioBuffer = processedBuffer;
 				} catch (error) {
 					this.logger.error('VAD preprocessing failed', error);
 					if (error instanceof AudioDecodingError && canUseOriginalFallback) {
@@ -170,18 +199,16 @@ export class TranscriptionController {
 						});
 						new Notice(t('notices.vadUnavailable'), 5000);
 						await this.cleanup();
-						return await this.transcribeDirectFile(audioFile, audioBuffer, abortSignal);
+						return await this.transcribeDirectFile(audioFile, audioBuffer, abortSignal, extension);
 					}
 					throw error;
 				}
-			} else {
-				// VAD not available, use original audio
 			}
 
-			if (!vadApplied && this.noVADFallback && canUseOriginalFallback) {
-				this.logger.info('Local VAD is unavailable; switching to the eligible original-file upload path');
+			if (!vadApplied && canUseOriginalFallback) {
+				this.logger.info('Using the original audio because preprocessing left it unchanged');
 				await this.cleanup();
-				return await this.transcribeDirectFile(audioFile, audioBuffer, abortSignal);
+				return await this.transcribeDirectFile(audioFile, audioBuffer, abortSignal, extension);
 			}
 
 			// Prepare workflow options
@@ -192,11 +219,18 @@ export class TranscriptionController {
 				effectiveStartTime,
 				effectiveEndTime,
 				abortSignal,
-				vadApplied ? `${audioFile.basename}.wav` : undefined
+				vadApplied && !processedAudio ? `${audioFile.basename}.wav` : undefined
 			);
 
+			if (vadApplied && processedAudio) {
+				options.processedAudio = processedAudio;
+			} else if (!vadApplied && extension !== originalExtension) {
+				options.sourceExtension = extension;
+				options.sourceFileName = `${audioFile.basename}.${extension}`;
+			}
+
 			// Create workflow
-			const { workflow, dictionaryCorrector } = this.createWorkflow();
+			const { workflow, dictionaryCorrector } = this.createWorkflow(sourceTime);
 
 			// Validate
 			const validation = await workflow.validate(audioFile, audioBuffer);
@@ -237,6 +271,9 @@ export class TranscriptionController {
 						modelUsed: result.modelUsed || this.settings.model,
 						partial: true
 					};
+					if (result.successfulChunks !== undefined) {
+						partialOutcome.successfulChunks = result.successfulChunks;
+					}
 					if (result.error) {
 						partialOutcome.error = result.error;
 					}
@@ -386,6 +423,7 @@ export class TranscriptionController {
 
 		// Create pipeline
 		const pipeline = new AudioPipeline({
+			model: this.settings.model,
 			audioProcessor,
 			chunkingService,
 			audioConfig
@@ -438,7 +476,7 @@ export class TranscriptionController {
 	/**
 	 * Create workflow based on model
 	 */
-	private createWorkflow(): { workflow: TranscriptionWorkflow; dictionaryCorrector: DictionaryCorrector } {
+	private createWorkflow(sourceTime?: SourceTime): { workflow: TranscriptionWorkflow; dictionaryCorrector: DictionaryCorrector } {
 		this.logger.debug('Creating transcription workflow', { model: this.settings.model });
 
 		// Get API key
@@ -458,7 +496,8 @@ export class TranscriptionController {
 			service = new WhisperTranscriptionService(apiKey, profile.id, dictionaryCorrector);
 			strategy = new WhisperTranscriptionStrategy(
 				service,
-				this.createProgressAdapter()
+				this.createProgressAdapter(),
+				sourceTime
 			);
 		} else {
 			this.logger.debug('Using OpenAI file transcription service', { model: profile.id });
@@ -483,7 +522,8 @@ export class TranscriptionController {
 	private async transcribeDirectFile(
 		audioFile: TFile,
 		audioBuffer: ArrayBuffer,
-		abortSignal?: AbortSignal
+		abortSignal: AbortSignal | undefined,
+		extension: string
 	): Promise<{ text: string; modelUsed: string }> {
 		if (abortSignal?.aborted) {
 			throw new DOMException('Transcription cancelled', 'AbortError');
@@ -501,20 +541,27 @@ export class TranscriptionController {
 			model: profile.id,
 			vadMode: 'disabled',
 			fileSizeBytes: audioBuffer.byteLength,
-			extension: audioFile.extension
+			extension,
+			audioOnly: true
 		})) {
 			throw new Error('The original file is not eligible for direct transcription upload.');
 		}
 		const model = profile.id;
 		const service = new GPT4oTranscriptionService(apiKey, model, dictionaryCorrector);
 		const mimeTypes = SUPPORTED_FORMATS.MIME_TYPES as Record<string, string>;
-		const mimeType = mimeTypes[audioFile.extension.toLowerCase()] ?? 'application/octet-stream';
+		const mimeType = extension === 'webm' ? 'audio/webm'
+			: extension === 'mp4' ? 'audio/mp4' : mimeTypes[extension] ?? 'application/octet-stream';
 		const options: TranscriptionOptions = {
 			language: this.settings.language || 'auto',
 			timestamps: false,
 			...(abortSignal ? { signal: abortSignal } : {})
 		};
-		const uploadFileName = `upload.${audioFile.extension.toLowerCase()}`;
+		const uploadFileName = `upload.${extension}`;
+		const task = this.progressTracker?.getCurrentTask();
+		if (task) {
+			this.progressTracker?.updateTotalChunks(task.id, 1);
+			this.progressTracker?.updateProgress(task.id, 0, t('modal.transcription.transcribing'), 10);
+		}
 		const result = await service.transcribeFile(
 			audioBuffer,
 			uploadFileName,
@@ -528,14 +575,12 @@ export class TranscriptionController {
 			throw new Error(result.error || t('errors.noTranscriptionResults'));
 		}
 
-		if (this.progressTracker) {
-			const currentTask = this.progressTracker.getCurrentTask();
-			if (currentTask) {
-				this.progressTracker.updateTotalChunks(currentTask.id, 1);
-				this.progressTracker.updateProgress(currentTask.id, 1, t('modal.transcription.savingResults'), 70);
-			}
+		if (task) {
+			const percentage = new SimpleProgressCalculator(this.settings.postProcessingEnabled).transcriptionProgress(1);
+			this.progressTracker?.updateProgress(task.id, 1, t('modal.transcription.transcribing'), percentage);
 		}
 
+		// Without overlapping audio there is no evidence that a repetition is accidental.
 		const correctedText = await this.applyDictionaryCorrection(result.text, dictionaryCorrector, abortSignal);
 		this.logger.info('Direct transcription completed', {
 			file: audioFile.name,
@@ -843,8 +888,7 @@ export class TranscriptionController {
 			postProcessingEnabled: settings.postProcessingEnabled
 		});
 		this.settings = settings;
-		// Clear cached instances to force recreation with new settings
-		this.audioPipeline = null;
+		// An in-flight job owns its pipeline until cleanup disposes it.
 	}
 
 		private getVadMode(): VADMode {

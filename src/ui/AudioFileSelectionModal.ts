@@ -9,6 +9,10 @@ import { collectAudioFiles } from './AudioFileCollection';
 
 import type { App, TFile } from 'obsidian';
 
+interface SelectionSession {
+	importing: boolean;
+}
+
 export class AudioFileSelectionModal extends Modal {
 	private files: TFile[] = [];
 	private filteredFiles: TFile[] = [];
@@ -16,6 +20,8 @@ export class AudioFileSelectionModal extends Modal {
 	private sortOrder: 'asc' | 'desc' = 'desc';
 	private searchQuery = '';
 	private selectedFile?: TFile;
+	// Present only while the modal is open and no file has been handed over.
+	private activeSession?: SelectionSession;
 	private onFileSelect: (file: TFile, isExternal: boolean, tempSessionId?: string) => void;
 	private tempFileManager: TempFileManager;
 	private okButton?: ButtonComponent;
@@ -47,12 +53,17 @@ export class AudioFileSelectionModal extends Modal {
 
 	private confirmSelection(file?: TFile, isExternal = false, tempSessionId?: string): void {
 		const target = file ?? this.selectedFile;
-		if (!target) {
+		if (!target || !this.activeSession) {
 			return;
 		}
+		// End the session first so repeated clicks and pending imports cannot select again.
+		delete this.activeSession;
 		this.setSelectedFile(target);
-		this.onFileSelect(target, isExternal, tempSessionId);
-		this.close();
+		try {
+			this.onFileSelect(target, isExternal, tempSessionId);
+		} finally {
+			this.close();
+		}
 	}
 
 	private buildSuggest(input: HTMLInputElement): void {
@@ -73,6 +84,7 @@ export class AudioFileSelectionModal extends Modal {
 
 	override onOpen() {
 		const { contentEl } = this;
+		this.activeSession = { importing: false };
 		contentEl.empty();
 		this.modalEl.addClass('ai-transcriber-modal');
 
@@ -270,10 +282,10 @@ export class AudioFileSelectionModal extends Modal {
 			let result: number;
 			switch (this.sortBy) {
 			case 'ctime':
-				result = b.stat.ctime - a.stat.ctime;
+				result = a.stat.ctime - b.stat.ctime;
 				break;
 			case 'mtime':
-				result = b.stat.mtime - a.stat.mtime;
+				result = a.stat.mtime - b.stat.mtime;
 				break;
 			case 'name':
 				result = a.basename.localeCompare(b.basename);
@@ -284,8 +296,7 @@ export class AudioFileSelectionModal extends Modal {
 			default:
 				return 0;
 			}
-			// 昇順の場合は結果を反転
-			return this.sortOrder === 'asc' ? -result : result;
+			return this.sortOrder === 'asc' ? result : -result;
 		});
 	}
 
@@ -299,9 +310,16 @@ export class AudioFileSelectionModal extends Modal {
                 file.path.toLowerCase().includes(query)
 			);
 		}
+		if (this.selectedFile && !this.filteredFiles.includes(this.selectedFile)) {
+			delete this.selectedFile;
+			this.okButton?.setDisabled(true);
+		}
 	}
 
 	private onExternalFileSelect() {
+		if (!this.activeSession || this.activeSession.importing) {
+			return;
+		}
 		const input = this.contentEl.createEl('input', {
 			type: 'file',
 			cls: 'ait-hidden',
@@ -310,55 +328,75 @@ export class AudioFileSelectionModal extends Modal {
 			}
 		});
 
-		input.onchange = async (e) => {
-			try {
-				const file = (e.target as HTMLInputElement).files?.[0];
-				if (!file) {
-					return;
-				}
-
-				if (!this.tempFileManager.checkFileSize(file, 500)) {
-					new Notice(t('errors.fileSizeExceeded'));
-					return;
-				}
-
-				const spaceCheck = await this.tempFileManager.estimateAvailableSpace();
-				if (!spaceCheck.available) {
-					new Notice(spaceCheck.message || t('errors.diskSpaceLow', { available: '0' }));
-					return;
-				}
-
-				this.contentEl.empty();
-				const progressContainer = this.contentEl.createDiv({ cls: 'copy-progress-container' });
-				progressContainer.createEl('h3', { text: t('modal.audioFileSelection.copying') });
-
-				const progressBar = progressContainer.createEl('progress', {
-					cls: 'ai-transcriber-progress',
-					attr: { max: '100', value: '0' }
-				});
-				const progressText = progressContainer.createDiv({ cls: 'ai-transcriber-progress-text' });
-
-				const result = await this.tempFileManager.copyExternalFile(file, (progress) => {
-					this.updateProgress(progressBar, progress);
-					progressText.setText(`${Math.round(progress)}%`);
-				});
-
-				this.confirmSelection(result.tFile, true, result.sessionId);
-			} catch (error) {
-				this.logger.error('Failed to copy external file:', error);
-				const errorMessage = error instanceof Error
-					? error.message
-					: typeof error === 'string'
-						? error
-						: 'Unknown error';
-				new Notice(`${t('errors.general')}: ${errorMessage}`);
-				this.close();
-			} finally {
-				input.remove();
+		input.onchange = () => {
+			const file = input.files?.[0];
+			input.remove();
+			if (file) {
+				void this.importExternalFile(file);
 			}
 		};
 
 		input.click();
+	}
+
+	private async importExternalFile(file: File): Promise<void> {
+		const session = this.activeSession;
+		if (!session || session.importing) {
+			return;
+		}
+		session.importing = true;
+
+		try {
+			if (!this.tempFileManager.checkFileSize(file)) {
+				new Notice(t('errors.messages.fileSizeExceeded'));
+				return;
+			}
+
+			const spaceCheck = await this.tempFileManager.estimateAvailableSpace();
+			if (this.activeSession !== session) {
+				return;
+			}
+			if (!spaceCheck.available) {
+				new Notice(spaceCheck.message || t('errors.diskSpaceLow', { available: '0' }));
+				return;
+			}
+
+			this.contentEl.empty();
+			const progressContainer = this.contentEl.createDiv({ cls: 'copy-progress-container' });
+			progressContainer.createEl('h3', { text: t('modal.audioFileSelection.copying') });
+
+			const progressBar = progressContainer.createEl('progress', {
+				cls: 'ai-transcriber-progress',
+				attr: { max: '100', value: '0' }
+			});
+			const progressText = progressContainer.createDiv({ cls: 'ai-transcriber-progress-text' });
+
+			const result = await this.tempFileManager.copyExternalFile(file, (progress) => {
+				this.updateProgress(progressBar, progress);
+				progressText.setText(`${Math.round(progress)}%`);
+			});
+
+			if (this.activeSession !== session) {
+				// Nobody received this copy, so the modal still owns it.
+				await this.tempFileManager.cleanup(result.tFile);
+				return;
+			}
+			this.confirmSelection(result.tFile, true, result.sessionId);
+		} catch (error) {
+			this.logger.error('Failed to copy external file:', error);
+			if (this.activeSession !== session) {
+				return;
+			}
+			const errorMessage = error instanceof Error
+				? error.message
+				: typeof error === 'string'
+					? error
+					: 'Unknown error';
+			new Notice(`${t('errors.general')}: ${errorMessage}`);
+			this.close();
+		} finally {
+			session.importing = false;
+		}
 	}
 
 	private updateProgress(element: HTMLProgressElement, percentage: number): void {
@@ -368,11 +406,12 @@ export class AudioFileSelectionModal extends Modal {
 
 	override onClose() {
 		const { contentEl } = this;
+		delete this.activeSession;
 		contentEl.empty();
 		this.fileSuggest?.close();
 		delete this.fileSuggest;
 
-		// クリーンアップはプラグイン起動時に一括で行うため、ここでは何もしない
+		// A pending import removes its own copy. Selected copies belong to the consumer.
 	}
 }
 

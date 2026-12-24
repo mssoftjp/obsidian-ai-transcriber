@@ -6,7 +6,9 @@
 import { AUDIO_CONSTANTS } from '../../config/constants';
 import { Logger } from '../../utils/Logger';
 
+import { calculatePcmWavBytes } from './PcmWavEncoder';
 import { encodePcmForTranscription } from './TranscriptionAudioEncoder';
+import { fitsSingleLocalUpload, UPLOAD_LIMIT_BYTES } from './UploadPolicy';
 
 import type { AudioProcessor } from './AudioProcessor';
 import type { AudioInput, ProcessedAudio, AudioChunk, AudioProcessingConfig } from './AudioTypes';
@@ -16,6 +18,7 @@ import type { ChunkStrategy } from '../chunking/ChunkingTypes';
 
 
 export interface AudioPipelineConfig {
+	model?: string;
 	audioProcessor: AudioProcessor;
 	chunkingService: ChunkingService;
 	audioConfig: AudioProcessingConfig;
@@ -25,12 +28,14 @@ export class AudioPipeline {
 	private audioProcessor: AudioProcessor;
 	private chunkingService: ChunkingService;
 	private config: AudioProcessingConfig;
+	private readonly model: string;
 	private logger: Logger;
 
 	constructor(config: AudioPipelineConfig) {
 		this.audioProcessor = config.audioProcessor;
 		this.chunkingService = config.chunkingService;
 		this.config = config.audioConfig;
+		this.model = config.model ?? '';
 		this.logger = Logger.getLogger('AudioPipeline');
 		this.logger.debug('AudioPipeline initialized', {
 			audioConfig: {
@@ -64,7 +69,7 @@ export class AudioPipeline {
 
 		// Step 1: Process audio to standardized format
 		this.logger.debug('Step 1: Processing audio to standardized format');
-		const processedAudio = await this.audioProcessor.process(input, {
+		const processedAudio = input.processedAudio ?? await this.audioProcessor.process(input, {
 			...(startTime !== undefined ? { startTime } : {}),
 			...(endTime !== undefined ? { endTime } : {}),
 			...(signal ? { signal } : {})
@@ -72,7 +77,11 @@ export class AudioPipeline {
 
 		// Step 2: Calculate chunking strategy
 		this.logger.debug('Step 2: Calculating chunking strategy');
-		const strategy = this.chunkingService.calculateStrategy(processedAudio);
+		const duration = processedAudio.duration;
+		const strategy: ChunkStrategy = fitsSingleLocalUpload(this.model, duration)
+			&& calculatePcmWavBytes(processedAudio.pcmData.length) <= UPLOAD_LIMIT_BYTES
+			? { needsChunking: false, totalChunks: 1, chunkCount: 1, chunkDuration: duration, overlapDuration: 0, totalDuration: duration }
+			: this.chunkingService.calculateStrategy(processedAudio);
 		this.logger.debug('Chunking strategy determined', {
 			strategyType: strategy.type,
 			needsChunking: strategy.needsChunking,

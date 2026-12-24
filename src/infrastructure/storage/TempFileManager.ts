@@ -7,6 +7,7 @@
 import { TFile, TFolder } from 'obsidian';
 
 import { SUPPORTED_FORMATS } from '../../config/constants';
+import { CLIENT_MEDIA_BUDGET } from '../../core/audio/MediaWorkBudget';
 import { t } from '../../i18n';
 import { Logger } from '../../utils/Logger';
 
@@ -375,7 +376,7 @@ export class TempFileManager {
 	 * @param maxSizeMB 最大サイズ（MB）
 	 * @returns サイズチェックOKかどうか
 	 */
-	checkFileSize(file: File, maxSizeMB: number = 500): boolean {
+	checkFileSize(file: File, maxSizeMB = CLIENT_MEDIA_BUDGET.maxEncodedBytes / (1024 * 1024)): boolean {
 		const fileSizeMB = file.size / (1024 * 1024);
 		return fileSizeMB <= maxSizeMB;
 	}

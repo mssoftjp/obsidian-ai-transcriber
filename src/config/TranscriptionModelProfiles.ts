@@ -37,6 +37,8 @@ interface TranscriptionModelProfileDefinition {
 	apiModel: string;
 	displayName: string;
 	isDefault: boolean;
+	/** Whether users can choose this model; retired profiles remain for compatibility. */
+	selectable: boolean;
 	workflow: TranscriptionWorkflow;
 	request: {
 		languageField: TranscriptionLanguageField;
@@ -67,6 +69,7 @@ export const TRANSCRIPTION_MODEL_PROFILES = [
 		apiModel: 'gpt-transcribe',
 		displayName: 'GPT Transcribe',
 		isDefault: true,
+		selectable: true,
 		workflow: 'openai-file',
 		request: {
 			languageField: 'languages'
@@ -95,6 +98,7 @@ export const TRANSCRIPTION_MODEL_PROFILES = [
 		apiModel: 'gpt-4o-transcribe',
 		displayName: 'GPT-4o Transcribe',
 		isDefault: false,
+		selectable: false,
 		workflow: 'openai-file',
 		request: {
 			languageField: 'language'
@@ -123,6 +127,7 @@ export const TRANSCRIPTION_MODEL_PROFILES = [
 		apiModel: 'gpt-4o-mini-transcribe',
 		displayName: 'GPT-4o Mini Transcribe',
 		isDefault: false,
+		selectable: false,
 		workflow: 'openai-file',
 		request: {
 			languageField: 'language'
@@ -151,6 +156,7 @@ export const TRANSCRIPTION_MODEL_PROFILES = [
 		apiModel: 'whisper-1',
 		displayName: 'OpenAI Whisper',
 		isDefault: false,
+		selectable: false,
 		workflow: 'whisper',
 		request: {
 			languageField: 'language'
@@ -168,10 +174,7 @@ export const TRANSCRIPTION_MODEL_PROFILES = [
 		ui: {
 			optionLabelKey: 'settings.model.whisperNoTimestamp',
 			providerKey: 'providers.whisper',
-			comparison: {
-				nameKey: 'settings.model.whisper',
-				descriptionKey: 'settings.model.whisperDesc'
-			}
+			comparison: null
 		}
 	},
 	{
@@ -179,6 +182,7 @@ export const TRANSCRIPTION_MODEL_PROFILES = [
 		apiModel: 'whisper-1',
 		displayName: 'OpenAI Whisper (timestamps)',
 		isDefault: false,
+		selectable: true,
 		workflow: 'whisper',
 		request: {
 			languageField: 'language'
@@ -196,7 +200,10 @@ export const TRANSCRIPTION_MODEL_PROFILES = [
 		ui: {
 			optionLabelKey: 'settings.model.whisperWithTimestamp',
 			providerKey: 'providers.whisperTs',
-			comparison: null
+			comparison: {
+				nameKey: 'settings.model.whisper',
+				descriptionKey: 'settings.model.whisperDesc'
+			}
 		}
 	}
 ] as const satisfies readonly TranscriptionModelProfileDefinition[];
@@ -207,6 +214,16 @@ export type OpenAIFileTranscriptionModel = Extract<
 	TranscriptionModelProfile,
 	{ workflow: 'openai-file' }
 >['id'];
+
+export const SELECTABLE_TRANSCRIPTION_MODEL_PROFILES = TRANSCRIPTION_MODEL_PROFILES.filter(
+	profile => profile.selectable
+);
+
+const LEGACY_MODEL_REPLACEMENTS: Partial<Record<TranscriptionModel, TranscriptionModel>> = {
+	'gpt-4o-transcribe': 'gpt-transcribe',
+	'gpt-4o-mini-transcribe': 'gpt-transcribe',
+	'whisper-1': 'gpt-transcribe'
+};
 
 const profilesById = new Map<string, TranscriptionModelProfile>(
 	TRANSCRIPTION_MODEL_PROFILES.map(profile => [profile.id, profile])
@@ -236,4 +253,12 @@ export function getTranscriptionModelProfile(model: string): TranscriptionModelP
 		);
 	}
 	return profile;
+}
+
+/** Resolve a saved model selection to a model that remains selectable. */
+export function migrateSavedTranscriptionModel(value: unknown): TranscriptionModel {
+	if (!isTranscriptionModel(value)) {
+		return DEFAULT_TRANSCRIPTION_MODEL;
+	}
+	return LEGACY_MODEL_REPLACEMENTS[value] ?? value;
 }

@@ -4,6 +4,7 @@ import { DEFAULT_API_SETTINGS } from './ApiSettings';
 import { APISettingsTab } from './ApiSettingsTab';
 import { APITranscriber } from './ApiTranscriber';
 import { SUPPORTED_FORMATS } from './config/constants';
+import { CLIENT_MEDIA_BUDGET } from './core/audio/MediaWorkBudget';
 import { ResourceManager } from './core/resources/ResourceManager';
 import { initializeI18n, initializeTranslations, t } from './i18n';
 import en from './i18n/translations/en';
@@ -318,30 +319,38 @@ export default class AITranscriberPlugin extends Plugin {
 			isExternal
 		});
 
-		// Check if API is configured (redundant check for safety)
-		if (!this.isApiConfigured()) {
-			this.logger.error('API key not configured when attempting transcription');
-			new Notice(t('notices.apiKeyNotConfigured'));
-			return;
-		}
-
 		const transcriber = this.transcriber;
-		if (!transcriber) {
-			this.logger.error('Transcriber is not initialized');
-			new Notice(t('errors.general'));
-			return;
+		let opened = false;
+		try {
+			if (file.stat.size > CLIENT_MEDIA_BUDGET.maxEncodedBytes) {
+				new Notice(t('errors.messages.fileSizeExceeded'));
+				return;
+			}
+			if (!this.isApiConfigured()) {
+				new Notice(t('notices.apiKeyNotConfigured'));
+				return;
+			}
+			if (!transcriber) {
+				new Notice(t('errors.general'));
+				return;
+			}
+			const modal = new APITranscriptionModal(
+				this.app,
+				this,
+				transcriber,
+				file,
+				this.settings,
+				this.progressTracker,
+				() => this.saveSettings(),
+				tempSessionId
+			);
+			modal.open();
+			opened = true;
+		} finally {
+			if (!opened && isExternal && tempSessionId) {
+				void new TempFileManager(this.app).cleanupSession(tempSessionId);
+			}
 		}
-		const modal = new APITranscriptionModal(
-			this.app,
-			this,
-			transcriber,
-			file,
-			this.settings,
-			this.progressTracker,
-			() => this.saveSettings(),
-			tempSessionId
-		);
-		modal.open();
 		this.logger.debug('Transcription modal opened');
 	}
 

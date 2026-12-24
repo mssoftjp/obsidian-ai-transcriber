@@ -33,11 +33,12 @@ export class WhisperTranscriptionStrategy extends TranscriptionStrategy {
 
 	constructor(
 		transcriptionService: TranscriptionService,
-		onProgress?: (progress: TranscriptionProgress) => void
+		onProgress?: (progress: TranscriptionProgress) => void,
+		sourceTime?: (time: number, edge: 'start' | 'end') => number
 	) {
 		super(transcriptionService, onProgress);
 		// Pass model name to merger for model-specific merge config
-		this.merger = new TranscriptionMerger(transcriptionService.modelId);
+		this.merger = new TranscriptionMerger(transcriptionService.modelId, sourceTime);
 		this.logger = Logger.getLogger('WhisperTranscriptionStrategy');
 
 		// Get rate limit delay from config based on model
@@ -69,7 +70,7 @@ export class WhisperTranscriptionStrategy extends TranscriptionStrategy {
 
 				// Report batch progress
 				this.reportProgress({
-					currentChunk: i + 1, // Use 1-based indexing to match GPT4o strategy
+					currentChunk: i,
 					totalChunks: chunks.length,
 					percentage: (i / chunks.length) * 90, // Reserve 10% for merging
 					operation: `Processing batch ${batchNumber}/${totalBatches} (${batch.length} chunks)`,
@@ -84,6 +85,14 @@ export class WhisperTranscriptionStrategy extends TranscriptionStrategy {
 
 				const batchResults = await Promise.all(batchPromises);
 				results.push(...batchResults);
+				this.reportProgress({
+					currentChunk: results.length,
+					totalChunks: chunks.length,
+					percentage: (results.length / chunks.length) * 90,
+					operation: t('modal.transcription.processing'),
+					estimatedTimeRemaining: this.calculateTimeRemaining(results.length, chunks.length, startTime),
+					cancellable: true
+				});
 
 				// Apply rate limiting between batches
 				if (i + this.maxConcurrency < chunks.length) {
@@ -138,11 +147,11 @@ export class WhisperTranscriptionStrategy extends TranscriptionStrategy {
 		if (valid.length === 0) {
 			const errorInfo = failed.map(f =>
 				t('modal.transcription.chunkFailureSummary', {
-					id: f.id.toString(),
+					id: (f.id + 1).toString(),
 					error: f.error || t('errors.general')
 				})
 			).join('\n');
-			const failedChunks = failed.map(f => f.id).join(', ') || failed.length.toString();
+			const failedChunks = failed.map(f => f.id + 1).join(', ') || failed.length.toString();
 			const notice = t('modal.transcription.partialFailedChunks', { chunks: failedChunks });
 			return `${notice}\n${errorInfo}`;
 		}
@@ -152,20 +161,14 @@ export class WhisperTranscriptionStrategy extends TranscriptionStrategy {
 			this.transcriptionService.modelId
 		).capabilities.timestamps;
 		if (isTimestampModel) {
-			const timestampMergeResults = this.trimCoveredSegmentsForTimestampMerge(results);
-			mergedText = this.merger.mergeWithTimestampsFormatted(timestampMergeResults, {
+			mergedText = this.merger.mergeWithTimestampsFormatted(results, {
 				includeFailures: true,
 				useTimestamps: true
 			});
 		} else {
-			// Whisper returns segments in verbose_json even when the user selected
-			// non-timestamp output. Remove segments fully covered by the preceding
-			// successful chunk before textual overlap removal handles boundary drift.
-			const modelConfig = getModelConfig(this.transcriptionService.modelId);
-			const mergeConfig = modelConfig.merging;
-			const textMergeResults = this.trimCoveredSegmentsForTextMerge(results);
-
-			mergedText = this.merger.mergeWithOverlapRemoval(textMergeResults, {
+			const mergeConfig = getModelConfig(this.transcriptionService.modelId).merging;
+			// Legacy plain text can lack segments. Do not discard text on timing alone.
+			mergedText = this.merger.mergeWithOverlapRemoval(results, {
 				removeOverlaps: true,
 				minMatchLength: mergeConfig.minMatchLength ?? 20,
 				separator: '\n\n',
@@ -181,7 +184,7 @@ export class WhisperTranscriptionStrategy extends TranscriptionStrategy {
 
 		// If we have partial results, prepend a notice
 		if (failed.length > 0) {
-			const failedChunks = failed.map(f => f.id).join(', ') || failed.length.toString();
+			const failedChunks = failed.map(f => f.id + 1).join(', ') || failed.length.toString();
 			const notice = t('modal.transcription.partialFailedChunks', { chunks: failedChunks });
 			return `${notice}\n\n${mergedText}`;
 		}
@@ -189,53 +192,8 @@ export class WhisperTranscriptionStrategy extends TranscriptionStrategy {
 		return mergedText;
 	}
 
-	private trimCoveredSegmentsForTimestampMerge(results: TranscriptionResult[]): TranscriptionResult[] {
-		const sorted = [...results].sort((left, right) => left.startTime - right.startTime);
-		let coveredUntil = Number.NEGATIVE_INFINITY;
-
-		return sorted.map(result => {
-			if (!result.success) {
-				return result;
-			}
-
-			const segments = result.segments;
-			let prepared = result;
-			if (segments && segments.length > 0 && result.startTime < coveredUntil) {
-				const uncoveredSegments = segments.filter(segment => segment.end > coveredUntil);
-				if (uncoveredSegments.length > 0 && uncoveredSegments.length < segments.length) {
-					prepared = { ...result, segments: uncoveredSegments };
-				}
-			}
-
-			coveredUntil = Math.max(coveredUntil, result.endTime);
-			return prepared;
-		});
-	}
-
-	private trimCoveredSegmentsForTextMerge(results: TranscriptionResult[]): TranscriptionResult[] {
-		const sorted = [...results].sort((left, right) => left.startTime - right.startTime);
-		let coveredUntil = Number.NEGATIVE_INFINITY;
-
-		return sorted.map(result => {
-			if (!result.success) {
-				return result;
-			}
-
-			const segments = result.segments;
-			let prepared = result;
-			if (segments && segments.length > 0 && result.startTime < coveredUntil) {
-				const uncoveredSegments = segments.filter(segment => segment.end > coveredUntil);
-				if (uncoveredSegments.length > 0 && uncoveredSegments.length < segments.length) {
-					prepared = {
-						...result,
-						text: uncoveredSegments.map(segment => segment.text).join(' ').trim()
-					};
-				}
-			}
-
-			coveredUntil = Math.max(coveredUntil, result.endTime);
-			return prepared;
-		});
+	protected override collectSegments(results: TranscriptionResult[]) {
+		return this.merger.mergeSegments(results);
 	}
 
 	/**

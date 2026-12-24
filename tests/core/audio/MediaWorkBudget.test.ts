@@ -33,6 +33,14 @@ describe('client media work budget', () => {
 		}, 16_000)).toThrow(/channel limit/);
 	});
 
+	it('allows an hour of 128 kbps stereo decoded directly at 16 kHz within the desktop budget', () => {
+		const check = (duration: number) => assertDecodedMediaWithinBudget(duration * 16000, {
+			length: duration * 16000, sampleRate: 16000, duration, numberOfChannels: 2
+		}, 16000);
+		expect(() => check(3600)).not.toThrow();
+		expect(() => check(4200)).toThrow(/memory budget/);
+	});
+
 	it('rejects a projected working set above the memory budget', () => {
 		const frames = 50_000_000;
 		expect(() => assertDecodedMediaWithinBudget(1024, {

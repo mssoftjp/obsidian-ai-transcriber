@@ -3,13 +3,14 @@
  * Handles API communication with the configured AI model
  */
 
-import { buildPostProcessingRequest, POST_PROCESSING_CONFIG } from '../../../config/openai/PostProcessingConfig';
+import { buildPostProcessingMetaRequest, buildPostProcessingRequest, POST_PROCESSING_CONFIG } from '../../../config/openai/PostProcessingConfig';
+import { throwIfAborted } from '../../../core/utils/CooperativeTask';
 import { LanguageDetector } from '../../../core/utils/LanguageDetector';
 import { Logger } from '../../../utils/Logger';
 import { SafeStorageService } from '../../storage/SafeStorageService';
-import { ApiClient } from '../ApiClient';
+import { ApiClient, RequestCancelledError } from '../ApiClient';
 
-import type { OpenAIChatResponse } from './OpenAIChatTypes';
+import type { ResponsesResult } from './OpenAIResponsesTypes';
 import type { APITranscriptionSettings } from '../../../ApiSettings';
 
 const MIN_OUTPUT_RETENTION_RATIO = 0.75;
@@ -17,6 +18,7 @@ const MIN_OUTPUT_RETENTION_RATIO = 0.75;
 export interface PostProcessingResult {
 	processedText: string;
 	confidence?: number;
+	fallbackCount?: number;
 	modelUsed: string;
 }
 
@@ -31,7 +33,8 @@ export class PostProcessingClient extends ApiClient {
 		super({
 			baseUrl: 'https://api.openai.com',
 			apiKey: apiKey,
-			timeout: 180000  // 180秒に延長（後処理用）
+			retryMode: 'rate-limit-only',
+			timeout: 180000
 		});
 
 		this.logger = Logger.getLogger('PostProcessingClient');
@@ -46,8 +49,10 @@ export class PostProcessingClient extends ApiClient {
 		context: string,
 		keywords: string[],
 		contextualGuidance: string = '',
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		language: string = LanguageDetector.detectLanguage(transcription)
 	): Promise<PostProcessingResult> {
+		throwIfAborted(signal);
 		const startTime = performance.now();
 		this.logger.debug('Starting post-processing', {
 			textLength: transcription.length,
@@ -57,29 +62,23 @@ export class PostProcessingClient extends ApiClient {
 		});
 
 		try {
-			// 言語を検出（簡易的な実装）
-			const detectedLanguage = this.detectLanguage(transcription);
-
 			const request = buildPostProcessingRequest(
 				transcription,
 				context,
 				keywords,
-				detectedLanguage,
+				language,
 				contextualGuidance
 			);
 
-			const response = await this.post<OpenAIChatResponse>(
+			const response = await this.post<ResponsesResult>(
 				POST_PROCESSING_CONFIG.endpoint,
 				request,
 				{},
 				signal
 			);
 
-				if (response.choices.length === 0) {
-					throw new Error('No response from post-processing model');
-				}
-
-				const processedText = getCompletedPostProcessingText(response, transcription);
+			throwIfAborted(signal);
+			const processedText = getCompletedPostProcessingText(response, transcription);
 
 			const elapsedTime = performance.now() - startTime;
 			this.logger.info('Post-processing completed', {
@@ -89,31 +88,37 @@ export class PostProcessingClient extends ApiClient {
 				tokensUsed: response.usage?.total_tokens
 			});
 
-				const result: PostProcessingResult = {
-					processedText,
-					modelUsed: POST_PROCESSING_CONFIG.model
-				};
-				if (response.usage) {
-					result.confidence = 0.9; // Placeholder confidence
-				}
-				return result;
-
-			} catch (error: unknown) {
-			const isAborted = signal?.aborted ?? false;
-			if (isAborted || (error instanceof Error && error.name === 'AbortError')) {
-				throw error;
-			}
-
-			const errorMessage = this.formatUnknownError(error);
-			this.logger.error('Processing failed', { error: errorMessage });
-
-			// Return original transcription on error
-			return {
-				processedText: transcription,
-				modelUsed: 'none',
-				confidence: 0
-			};
+			return { processedText, modelUsed: POST_PROCESSING_CONFIG.model };
+		} catch (error) {
+			rethrowCancellation(error, signal);
+			this.logger.warn('Processing failed; retaining source segment');
+			return { processedText: transcription, modelUsed: 'none', confidence: 0, fallbackCount: 1 };
 		}
+	}
+
+	async reduceMetaInfo(rawContent: string, language: string, signal?: AbortSignal): Promise<{
+		keywords: string[];
+		context: string;
+	}> {
+		throwIfAborted(signal);
+		const response = await this.post<ResponsesResult>(
+			POST_PROCESSING_CONFIG.endpoint,
+			buildPostProcessingMetaRequest(rawContent, language),
+			{},
+			signal
+		);
+		throwIfAborted(signal);
+		const metadata: unknown = JSON.parse(completedText(response));
+		if (!metadata || typeof metadata !== 'object' ||
+			!('context' in metadata) || typeof metadata.context !== 'string' ||
+			!('keywords' in metadata) || !Array.isArray(metadata.keywords) ||
+			!metadata.keywords.every((word): word is string => typeof word === 'string')) {
+			throw new Error('Invalid metadata response');
+		}
+		return {
+			context: metadata.context,
+			keywords: metadata.keywords.slice(0, POST_PROCESSING_CONFIG.limitations.maxKeywords)
+		};
 	}
 
 	/**
@@ -125,24 +130,11 @@ export class PostProcessingClient extends ApiClient {
 		model: string;
 	}> {
 		try {
-			// Simple validation request
-			const testRequest = {
-				model: POST_PROCESSING_CONFIG.model,
-				messages: [
-					{
-						role: 'system',
-						content: 'Test'
-					},
-					{
-						role: 'user',
-						content: 'Hello'
-					}
-				],
-				max_completion_tokens: 5,
-				reasoning_effort: 'minimal'
-			};
-
-			await this.post<OpenAIChatResponse>(POST_PROCESSING_CONFIG.endpoint, testRequest);
+			const response = await this.post<ResponsesResult>(
+				POST_PROCESSING_CONFIG.endpoint,
+				buildPostProcessingRequest('Hello.', '', [], 'en')
+			);
+			completedText(response);
 
 			return {
 				isValid: true,
@@ -181,14 +173,6 @@ export class PostProcessingClient extends ApiClient {
 	}
 
 	/**
-	 * Detect language from text (simple implementation)
-	 * 言語検出の簡易実装
-	 */
-	private detectLanguage(text: string): string {
-		return LanguageDetector.detectLanguage(text);
-	}
-
-	/**
 	 * Normalize unknown error values into a safe string
 	 */
 	private formatUnknownError(error: unknown): string {
@@ -207,20 +191,49 @@ export class PostProcessingClient extends ApiClient {
 	}
 }
 
-export function getCompletedPostProcessingText(
-	response: OpenAIChatResponse,
-	originalText: string
-): string {
-	const firstChoice = response.choices[0];
-	if (!firstChoice?.message?.content) {
-		throw new Error('No content returned from post-processing model');
+export function rethrowCancellation(error: unknown, signal?: AbortSignal): void {
+	if ((signal?.aborted ?? false) || error instanceof RequestCancelledError ||
+		((error instanceof Error || error instanceof DOMException) && error.name === 'AbortError')) {
+		throw error;
 	}
-	if (firstChoice.finish_reason !== 'stop') {
-		throw new Error(`Post-processing output was incomplete: ${firstChoice.finish_reason ?? 'unknown'}`);
+}
+
+function completedText(response: ResponsesResult): string {
+	if (response.status !== 'completed' || (response.error ?? null) !== null ||
+		(response.incomplete_details ?? null) !== null || !Array.isArray(response.output)) {
+		throw new Error('Post-processing response was incomplete');
 	}
 
-	const processedText = firstChoice.message.content.trim();
-	const minimumLength = Math.floor(originalText.trim().length * MIN_OUTPUT_RETENTION_RATIO);
+	const parts: string[] = [];
+	for (const item of response.output) {
+		if (item.type === 'reasoning' || (item.type === 'message' && item.phase === 'commentary')) {
+			continue;
+		}
+		if ((item.phase ?? 'final_answer') !== 'final_answer' || item.type !== 'message' ||
+			item.role !== 'assistant' || item.status !== 'completed' ||
+			!Array.isArray(item.content) || !item.content.length) {
+			throw new Error('Invalid post-processing message');
+		}
+		for (const part of item.content) {
+			if (part.type !== 'output_text' || typeof part.text !== 'string') {
+				throw new Error('Refused or invalid post-processing output');
+			}
+			parts.push(part.text);
+		}
+	}
+	const text = parts.join('').trim();
+	if (!text) {
+		throw new Error('Empty post-processing output');
+	}
+	return text;
+}
+
+export function getCompletedPostProcessingText(
+	response: ResponsesResult,
+	originalText: string
+): string {
+	const processedText = completedText(response);
+	const minimumLength = Math.ceil(originalText.trim().length * MIN_OUTPUT_RETENTION_RATIO);
 	if (processedText.length < minimumLength) {
 		throw new Error('Post-processing output was unexpectedly shorter than the transcription');
 	}

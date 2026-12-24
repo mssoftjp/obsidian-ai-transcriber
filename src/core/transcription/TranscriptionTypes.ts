@@ -64,6 +64,7 @@ export interface TranscriptionOutcome {
 	text: string;
 	modelUsed: string;
 	partial?: boolean;
+	successfulChunks?: number;
 	error?: string;
 }
 

@@ -19,7 +19,7 @@ describe('dictionary correction descriptions', () => {
 
 	it('uses concise Japanese copy that explicitly states API cost behavior', () => {
 		expect(ja.modal.transcription.processingOptions.enablePostProcessingDesc).toBe(
-			'AIで文字起こしを読みやすく整えます。文字起こしとは別にAPI利用料金がかかります。'
+			'ファイルごとに確認すると、文字起こし結果をOpenAIに送信して整えます。別途料金がかかります。'
 		);
 		expect(ja.modal.transcription.processingOptions.enableDictionaryCorrectionDesc).toBe(
 			'固定補正はAPIを使わないため、追加料金はかかりません。文脈補正はAI後処理がオンの場合のみ適用され、AI後処理の料金がかかります。'

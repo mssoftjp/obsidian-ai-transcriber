@@ -4,12 +4,16 @@ describe('buildGPT4oTranscribeRequest', () => {
 	it('uses the repeated-languages dialect for GPT Transcribe', () => {
 		const request = buildGPT4oTranscribeRequest({
 			model: 'gpt-transcribe',
-			language: 'ja'
+			language: 'ja',
+			response_format: 'text',
+			temperature: 1,
+			stream: true,
+			include: ['logprobs']
 		});
 
-		expect(request).toMatchObject({
+		expect(request).toStrictEqual({
 			model: 'gpt-transcribe',
-			temperature: 0,
+			response_format: 'json',
 			languages: ['ja']
 		});
 		expect(request).not.toHaveProperty('language');

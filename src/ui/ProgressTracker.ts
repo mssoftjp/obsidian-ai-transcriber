@@ -2,6 +2,7 @@ import { getLanguage } from 'obsidian';
 
 import { UI_CONSTANTS } from '../config/constants';
 import { TranscriptionBusyError } from '../core/transcription/TranscriptionJob';
+import { t } from '../i18n';
 import { Logger } from '../utils/Logger';
 
 import type { PluginStateRepository } from '../infrastructure/storage/PluginStateRepository';
@@ -19,6 +20,7 @@ export interface TranscriptionTask {
 	completedChunks: number;
 	status: 'idle' | 'processing' | 'completed' | 'error' | 'partial' | 'cancelled';
 	result?: string;
+	characterCount?: number;
 	error?: string;
 	provider?: string;
 	estimatedCost?: number;
@@ -34,6 +36,8 @@ export interface TranscriptionHistory {
 
 export type ProgressListener = (task: TranscriptionTask | null) => void;
 export class ProgressTracker {
+	private phase: 'preparingAudio' | 'transcribing' | 'postProcessing' | 'savingResults' = 'preparingAudio';
+	private partialResult = false;
 	private currentTask: TranscriptionTask | null = null;
 	private history: TranscriptionTask[] = [];
 	private listeners: ProgressListener[] = [];
@@ -71,6 +75,8 @@ export class ProgressTracker {
 		if (estimatedCost !== undefined) {
 			task.estimatedCost = estimatedCost;
 		}
+		this.phase = 'preparingAudio';
+		this.partialResult = false;
 		this.currentTask = task;
 
 		this.logger.info('Transcription task started', {
@@ -87,15 +93,35 @@ export class ProgressTracker {
 	/**
 	 * Update progress of current task
 	 */
-	updateProgress(taskId: string, completedChunks: number, _message?: string, unifiedPercentage?: number): void {
-		if (this.currentTask?.id !== taskId) {
+	updateProgress(taskId: string, completedChunks: number, message?: string, unifiedPercentage?: number): void {
+		if (this.currentTask?.id !== taskId || this.currentTask.status !== 'processing') {
 			this.logger.warn(`No active task with ID: ${taskId}`);
 			return;
 		}
 
-		this.currentTask.completedChunks = completedChunks;
-		if (unifiedPercentage !== undefined) {
-			this.currentTask.unifiedPercentage = unifiedPercentage;
+		const task = this.currentTask;
+		if (!Number.isSafeInteger(completedChunks) || completedChunks < task.completedChunks
+			|| completedChunks > task.totalChunks || (unifiedPercentage !== undefined
+				&& (!Number.isFinite(unifiedPercentage) || unifiedPercentage > 95 || unifiedPercentage < this.getProgressPercentage()))) {
+			return;
+		}
+
+		task.completedChunks = completedChunks;
+		const percentage = unifiedPercentage ?? (task.totalChunks > 0 ? 90 * completedChunks / task.totalChunks : 0);
+		task.unifiedPercentage = Math.max(task.unifiedPercentage ?? 0, Math.floor(percentage));
+
+		// Only display known localized phases. Strategy messages may include raw
+		// batch details or announce completion before the note has been saved.
+		if (message === t('modal.transcription.partialResult')) {
+			this.partialResult = true;
+		}
+		if ((message === undefined && (unifiedPercentage === 90 || unifiedPercentage === 95))
+			|| (message === t('modal.transcription.savingResults') && percentage >= 90)) {
+			this.phase = 'savingResults';
+		} else if (message === t('modal.transcription.postProcessing') || (message === undefined && unifiedPercentage === 80)) {
+			this.phase = 'postProcessing';
+		} else if (this.phase === 'preparingAudio' && message !== t('modal.transcription.preparingAudio')) {
+			this.phase = 'transcribing';
 		}
 		this.notifyListeners();
 	}
@@ -104,12 +130,13 @@ export class ProgressTracker {
 	 * Update total chunks of current task
 	 */
 	updateTotalChunks(taskId: string, totalChunks: number): void {
-		if (this.currentTask?.id !== taskId) {
+		if (this.currentTask?.id !== taskId || this.currentTask.status !== 'processing') {
 			this.logger.warn(`No active task with ID: ${taskId}`);
 			return;
 		}
 
-		if (this.currentTask.totalChunks !== totalChunks) {
+		if (Number.isSafeInteger(totalChunks) && totalChunks > 0 && totalChunks >= this.currentTask.completedChunks
+			&& this.currentTask.totalChunks !== totalChunks) {
 			this.currentTask.totalChunks = totalChunks;
 			this.notifyListeners();
 		}
@@ -119,12 +146,14 @@ export class ProgressTracker {
 	 * Complete the current task successfully
 	 */
 	completeTask(taskId: string, result: string): void {
-		if (this.currentTask?.id !== taskId) {
+		if (this.currentTask?.id !== taskId || this.currentTask.status !== 'processing') {
 			this.logger.warn(`No active task with ID: ${taskId}`);
 			return;
 		}
 
 		this.currentTask.status = 'completed';
+		this.currentTask.characterCount = result.length;
+		this.currentTask.unifiedPercentage = 100;
 		// 履歴には結果を保存しない（ファイルパスのみで十分）
 		this.currentTask.endTime = Date.now();
 		this.currentTask.completedChunks = this.currentTask.totalChunks;
@@ -152,16 +181,17 @@ export class ProgressTracker {
 	/**
 	 * Mark task as partially completed
 	 */
-	partialCompleteTask(taskId: string, result: string, completedChunks: number): void {
-		if (this.currentTask?.id !== taskId) {
+	partialCompleteTask(taskId: string, result: string, completedChunks?: number): void {
+		if (this.currentTask?.id !== taskId || this.currentTask.status !== 'processing') {
 			this.logger.warn(`No active task with ID: ${taskId}`);
 			return;
 		}
 
 		this.currentTask.status = 'partial';
+		this.currentTask.characterCount = result.length;
 		// 履歴には結果を保存しない
 		this.currentTask.endTime = Date.now();
-		this.currentTask.completedChunks = completedChunks;
+		this.currentTask.completedChunks = completedChunks ?? this.currentTask.completedChunks;
 
 		// プレビュー用に最初の50文字を保存（改行を除去）
 		if (result) {
@@ -185,7 +215,7 @@ export class ProgressTracker {
 	 * Mark task as failed
 	 */
 	failTask(taskId: string, error: string): void {
-		if (this.currentTask?.id !== taskId) {
+		if (this.currentTask?.id !== taskId || this.currentTask.status !== 'processing') {
 			this.logger.warn(`No active task with ID: ${taskId}`);
 			return;
 		}
@@ -210,7 +240,7 @@ export class ProgressTracker {
 	 * Cancel the current task
 	 */
 	cancelTask(taskId: string): void {
-		if (this.currentTask?.id !== taskId) {
+		if (this.currentTask?.id !== taskId || this.currentTask.status !== 'processing') {
 			this.logger.warn(`No active task with ID: ${taskId}`);
 			return;
 		}
@@ -229,7 +259,7 @@ export class ProgressTracker {
 	 * Set the output file path for the current task
 	 */
 	setOutputFilePath(taskId: string, filePath: string): void {
-		if (this.currentTask?.id !== taskId) {
+		if (this.currentTask?.id !== taskId || this.currentTask.status !== 'processing') {
 			this.logger.warn(`No active task with ID: ${taskId}`);
 			return;
 		}
@@ -244,11 +274,15 @@ export class ProgressTracker {
 	 * Update task status without completing it
 	 */
 	updateTaskStatus(taskId: string, status: 'idle' | 'processing' | 'completed' | 'error' | 'partial' | 'cancelled'): void {
-		if (this.currentTask?.id !== taskId) {
+		if (this.currentTask?.id !== taskId || this.currentTask.status !== 'processing') {
 			this.logger.warn(`No active task with ID: ${taskId}`);
 			return;
 		}
 
+		if (status === 'completed') {
+			// Only completeTask can confirm a successful save.
+			return;
+		}
 		this.currentTask.status = status;
 		this.notifyListeners();
 	}
@@ -308,17 +342,24 @@ export class ProgressTracker {
 			return 0;
 		}
 
-		// 統一された進捗があればそれを使用
-		if (this.currentTask.unifiedPercentage !== undefined) {
-			return this.currentTask.unifiedPercentage;
+		return this.currentTask.unifiedPercentage ?? 0;
+	}
+
+	getProgressText(dots = ''): string {
+		const task = this.currentTask;
+		if (!task) {
+			return '';
+		}
+		if (task.status !== 'processing' && task.status !== 'completed') {
+			return t(`common.${task.status}`);
 		}
 
-		// フォールバック: チャンクベースの計算
-		if (this.currentTask.totalChunks === 0) {
-			return 0;
-		}
-
-		return Math.round((this.currentTask.completedChunks / this.currentTask.totalChunks) * 100);
+		// The initial total is a placeholder. A partial result may include failed attempts.
+		const showCounts = task.status === 'completed' || (this.phase !== 'preparingAudio' && !this.partialResult);
+		const counts = showCounts && task.totalChunks > 0
+			? ` (${task.completedChunks}/${task.totalChunks})` : '';
+		const phase = task.status === 'completed' ? t('statusBar.completed') : t(`modal.transcription.${this.phase}`);
+		return `${phase}${dots} ${this.getProgressPercentage()}%${counts}`;
 	}
 
 	/**
@@ -329,7 +370,7 @@ export class ProgressTracker {
 			return '0:00';
 		}
 
-		const elapsed = Date.now() - this.currentTask.startTime;
+		const elapsed = (this.currentTask.endTime ?? Date.now()) - this.currentTask.startTime;
 		const minutes = Math.floor(elapsed / 60000);
 		const seconds = Math.floor((elapsed % 60000) / 1000);
 
@@ -344,7 +385,7 @@ export class ProgressTracker {
 			return '--:--';
 		}
 
-		const elapsed = Date.now() - this.currentTask.startTime;
+		const elapsed = (this.currentTask.endTime ?? Date.now()) - this.currentTask.startTime;
 		const perChunk = elapsed / this.currentTask.completedChunks;
 		const remaining = (this.currentTask.totalChunks - this.currentTask.completedChunks) * perChunk;
 

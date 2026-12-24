@@ -1,7 +1,7 @@
 
 import { DEFAULT_API_SETTINGS } from '../../ApiSettings';
 import { UI_CONSTANTS } from '../../config/constants';
-import { isTranscriptionModel } from '../../config/TranscriptionModelProfiles';
+import { migrateSavedTranscriptionModel } from '../../config/TranscriptionModelProfiles';
 
 import type { APITranscriptionSettings, LanguageDictionaries, UserDictionary, DictionaryEntry, ContextualCorrection } from '../../ApiSettings';
 import type { TranscriptionTask } from '../../ui/ProgressTracker';
@@ -84,10 +84,7 @@ function normalizeStoredSettings(data: Record<string, unknown>): StoredSettings 
 		const fallback = DEFAULT_SETTINGS_CORE[key];
 		return typeof value === 'boolean' ? value : Boolean(fallback);
 	};
-	const modelValue = data['model'];
-	const model = isTranscriptionModel(modelValue)
-		? modelValue
-		: DEFAULT_SETTINGS_CORE.model;
+	const model = migrateSavedTranscriptionModel(data['model']);
 	const vadValue = data['vadMode'];
 	const vadMode = vadValue === 'local' ? 'local' : 'disabled';
 
@@ -97,6 +94,7 @@ function normalizeStoredSettings(data: Record<string, unknown>): StoredSettings 
 		openaiApiKey: getString('openaiApiKey'),
 		model,
 		vadMode,
+		saveUploadData: getBoolean('saveUploadData'),
 		postProcessingEnabled: getBoolean('postProcessingEnabled'),
 		dictionaryCorrectionEnabled: getBoolean('dictionaryCorrectionEnabled'),
 		transcriptionOutputFolder: getString('transcriptionOutputFolder'),
@@ -115,6 +113,7 @@ function isValidStoredSettings(data: Record<string, unknown>): boolean {
 		&& data['openaiApiKey'] === normalized.openaiApiKey
 		&& data['model'] === normalized.model
 		&& data['vadMode'] === normalized.vadMode
+		&& (data['saveUploadData'] === undefined || data['saveUploadData'] === normalized.saveUploadData)
 		&& data['postProcessingEnabled'] === normalized.postProcessingEnabled
 		&& data['dictionaryCorrectionEnabled'] === normalized.dictionaryCorrectionEnabled
 		&& data['transcriptionOutputFolder'] === normalized.transcriptionOutputFolder

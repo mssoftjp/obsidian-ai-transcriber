@@ -3,9 +3,11 @@
  * Coordinates the post-processing workflow
  */
 
-import { buildPostProcessingMetaRequest, POST_PROCESSING_CONFIG, estimateTokenCount } from '../../config/openai/PostProcessingConfig';
+import { POST_PROCESSING_CONFIG, estimateTokenCount } from '../../config/openai/PostProcessingConfig';
+import { estimateCharCount } from '../../config/TokenConstants';
+import { throwIfAborted } from '../../core/utils/CooperativeTask';
 import { LanguageDetector } from '../../core/utils/LanguageDetector';
-import { PostProcessingClient } from '../../infrastructure/api/openai/PostProcessingClient';
+import { PostProcessingClient, rethrowCancellation } from '../../infrastructure/api/openai/PostProcessingClient';
 import { Logger } from '../../utils/Logger';
 
 import { formatContextualGuidance, selectContextualGuidance } from './ContextualDictionaryGuidance';
@@ -16,8 +18,11 @@ import {
 
 import type { APITranscriptionSettings, ContextualCorrection } from '../../ApiSettings';
 import type { TranscriptionMetaInfo } from '../../core/transcription/TranscriptionTypes';
-import type { OpenAIChatResponse } from '../../infrastructure/api/openai/OpenAIChatTypes';
 import type { PostProcessingResult } from '../../infrastructure/api/openai/PostProcessingClient';
+
+function truncateAtCharacterBoundary(text: string, limit: number): string {
+	return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+}
 
 export interface ProcessedTranscription {
 	originalText: string;
@@ -37,7 +42,7 @@ export class PostProcessingService {
 		this.client = client ?? new PostProcessingClient(settings);
 		this.logger = Logger.getLogger('PostProcessingService');
 		this.logger.debug('PostProcessingService initialized', {
-			postProcessingModel: settings.postProcessingModel
+			postProcessingModel: POST_PROCESSING_CONFIG.model
 		});
 	}
 
@@ -50,6 +55,7 @@ export class PostProcessingService {
 		contextualCorrections: ContextualCorrection[] = [],
 		signal?: AbortSignal
 	): Promise<ProcessedTranscription> {
+		throwIfAborted(signal);
 		const startTime = Date.now();
 		this.logger.info('Starting post-processing', {
 			textLength: transcription.length,
@@ -61,6 +67,13 @@ export class PostProcessingService {
 			// Step 1: Extract and reduce meta information
 			this.logger.debug('Step 1: Reducing meta information');
 			const reducedMeta = await this.reduceMetaInfo(metaInfo, signal);
+			// Bound both local fallback and model output before reusing it for every segment.
+			const limits = POST_PROCESSING_CONFIG.limitations;
+			const context = truncateAtCharacterBoundary(reducedMeta.context,
+				estimateCharCount(limits.contextTokenLimit, metaInfo.language));
+			const keywords = reducedMeta.keywords.slice(0, limits.maxKeywords)
+				.map(keyword => truncateAtCharacterBoundary(keyword, 80));
+			throwIfAborted(signal);
 
 			// Step 2: Check if segmentation is needed
 			this.logger.debug('Step 2: Checking segmentation requirements');
@@ -81,12 +94,16 @@ export class PostProcessingService {
 			let fallbackCount = 0;
 
 			for (let index = 0; index < segments.length; index++) {
-				if (signal?.aborted) {
-					throw new DOMException('Post-processing cancelled', 'AbortError');
-				}
-				const segment = segments[index];
+				throwIfAborted(signal);
+				let segment = segments[index];
 				if (!segment) {
 					continue;
+				}
+				// A forced UTF-16 split can leave half an emoji in each request.
+				const next = segments[index + 1];
+				if (next && /[\uD800-\uDBFF]$/.test(segment) && /^[\uDC00-\uDFFF]/.test(next)) {
+					segments[index + 1] = segment.slice(-1) + next;
+					segment = segment.slice(0, -1);
 				}
 				const guidanceEntries = selectContextualGuidance(
 					contextualCorrections,
@@ -99,20 +116,19 @@ export class PostProcessingService {
 				try {
 					const segmentResult = await this.client.processTranscription(
 						segment,
-						reducedMeta.context,
-						reducedMeta.keywords,
+						context,
+						keywords,
 						contextualGuidance,
-						signal
+						signal,
+						this.settings.language === language ? language : 'auto'
 					);
-					processedSegment = restoreSegmentBoundaryWhitespace(
-						segment,
-						segmentResult.processedText
-					);
+					throwIfAborted(signal);
 					usedFallback = segmentResult.modelUsed === 'none';
-				} catch (error) {
-					if ((signal?.aborted ?? false) || (error instanceof Error && error.name === 'AbortError')) {
-						throw error;
+					if (!usedFallback) {
+						processedSegment = restoreSegmentBoundaryWhitespace(segment, segmentResult.processedText);
 					}
+				} catch (error) {
+					rethrowCancellation(error, signal);
 					usedFallback = true;
 					this.logger.warn('Post-processing segment failed; retaining source segment', {
 						segmentIndex: index + 1,
@@ -149,6 +165,7 @@ export class PostProcessingService {
 				metaInfo,
 				processingResult: {
 					processedText,
+					fallbackCount,
 					modelUsed: fallbackCount === segments.length ? 'none' : POST_PROCESSING_CONFIG.model,
 					confidence: fallbackCount === 0 ? 0.9 : 0
 				},
@@ -156,13 +173,8 @@ export class PostProcessingService {
 			};
 
 		} catch (error) {
-			const isAborted = signal?.aborted ?? false;
-			if (isAborted || (error instanceof Error && error.name === 'AbortError')) {
-				throw error;
-			}
-
-			this.logger.error('Post-processing failed', error);
-			this.logger.error('Processing failed', error);
+			rethrowCancellation(error, signal);
+			this.logger.warn('Post-processing failed; retaining source transcription');
 
 			// Return original transcription on error
 			return {
@@ -172,6 +184,7 @@ export class PostProcessingService {
 				processingResult: {
 					processedText: transcription,
 					modelUsed: 'none',
+					fallbackCount: 1,
 					confidence: 0
 				},
 				duration: (Date.now() - startTime) / 1000
@@ -197,55 +210,10 @@ export class PostProcessingService {
 				return parsed;
 			}
 
-			// Use AI to reduce meta information
-			const request = buildPostProcessingMetaRequest(
-				metaInfo.rawContent,
-				metaInfo.language
-			);
-
-			const response = await this.client['post']<OpenAIChatResponse>(
-				POST_PROCESSING_CONFIG.endpoint,
-				request,
-				{},
-				signal
-			);
-
-			if (response.choices.length === 0) {
-				throw new Error('No response from meta reduction');
-			}
-
-			const firstChoice = response.choices[0];
-			const content = firstChoice?.message?.content;
-			if (!content) {
-				throw new Error('Empty response from meta reduction');
-			}
-			if (firstChoice.finish_reason !== 'stop') {
-				throw new Error(`Meta reduction output was incomplete: ${firstChoice.finish_reason ?? 'unknown'}`);
-			}
-
-			// Parse JSON response
-			try {
-				const reduced = JSON.parse(content) as {
-					keywords?: string[] | string;
-					context?: string;
-				};
-				const keywords = Array.isArray(reduced.keywords)
-					? reduced.keywords
-					: typeof reduced.keywords === 'string'
-						? [reduced.keywords]
-						: [];
-				const context = typeof reduced.context === 'string' ? reduced.context : '';
-				return {
-					keywords,
-					context
-				};
-			} catch (parseError) {
-				this.logger.error('Failed to parse meta reduction response', parseError);
-				return this.parseMetaInfo(metaInfo.rawContent);
-			}
-
+			return await this.client.reduceMetaInfo(metaInfo.rawContent, metaInfo.language, signal);
 		} catch (error) {
-			this.logger.error('Meta reduction failed', error);
+			rethrowCancellation(error, signal);
+			this.logger.warn('Meta reduction failed; using local metadata');
 			// Fallback to simple parsing
 			return this.parseMetaInfo(metaInfo.rawContent);
 		}
@@ -407,7 +375,9 @@ export class PostProcessingService {
 	 * Detect language from text
 	 */
 	private detectLanguage(text: string): 'ja' | 'en' | 'zh' | 'ko' {
-		return LanguageDetector.detectLanguage(text);
+		const { language } = this.settings;
+		return language === 'ja' || language === 'en' || language === 'zh' || language === 'ko'
+			? language : LanguageDetector.detectLanguage(text);
 	}
 
 }

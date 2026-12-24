@@ -47,7 +47,12 @@ describe('AudioConverter cooperative work', () => {
 			numberOfChannels: 1,
 			getChannelData: () => channelData
 		} as unknown as AudioBuffer;
+		const contextOptions: unknown[] = [];
 		class TestAudioContext {
+			constructor(options?: AudioContextOptions) {
+				contextOptions.push(options);
+			}
+
 			decodeAudioData(): Promise<AudioBuffer> {
 				return Promise.resolve(decoded);
 			}
@@ -68,6 +73,7 @@ describe('AudioConverter cooperative work', () => {
 			targetSampleRate: 16
 		});
 
+		expect(contextOptions).toEqual([{ sampleRate: 16 }]);
 		expect(result.rangeApplied).toBe(true);
 		expect(result.rangeStart).toBe(0.25);
 		expect(result.rangeEnd).toBe(0.75);

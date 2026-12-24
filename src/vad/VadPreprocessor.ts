@@ -9,6 +9,7 @@ import { t } from '../i18n';
 import { Logger } from '../utils/Logger';
 
 import { WebRTCVADProcessor } from './processors/WebrtcVadProcessor';
+import { speechTimeline, type SourceTime } from './SpeechTimeline';
 import { AudioConverter } from './utils/AudioConverter';
 
 import type {
@@ -16,10 +17,18 @@ import type {
 	VADProcessor,
 	VADResult
 } from './VadTypes';
+import type { ProcessedAudio } from '../core/audio/AudioTypes';
 import type { App, TFile } from 'obsidian';
 
 export interface VADProcessOptions {
 	sourceBuffer?: ArrayBuffer;
+	onTimeline?: (map: SourceTime) => void;
+	/** Return the source buffer with PCM delivered separately instead of rendering an intermediate WAV. */
+	reusePcm?: boolean;
+	/** Retain the original compressed recording when VAD kept the entire source. */
+	preserveUnchanged?: boolean;
+	/** The selected range is already applied, and onTimeline uses the same clock. */
+	onProcessedAudio?: (audio: ProcessedAudio) => void;
 	signal?: AbortSignal;
 }
 
@@ -215,13 +224,12 @@ export class VADPreprocessor {
 				// 統計情報をログ（範囲情報を含む）
 				this.logStatistics(result, performance.now() - processingStartTime, actualRangeStart, actualRangeEnd);
 
-				// 処理された音声をWAVにエンコード
-				this.logger.debug('Encoding processed audio to WAV');
-				const processedWav = await this.audioConverter.encodeToWAV(
-					result.processedAudio,
-					sampleRate,
-					options.signal
-				);
+				if (options.preserveUnchanged && !hasRequestedRange && result.processedAudio === audioData) {
+					return audioBuffer;
+				}
+				const output = options.reusePcm && options.onProcessedAudio
+					? audioBuffer
+					: await this.audioConverter.encodeToWAV(result.processedAudio, sampleRate, options.signal);
 
 				const totalTime = performance.now() - processingStartTime;
 				this.logger.info('VAD processing completed', {
@@ -231,7 +239,9 @@ export class VADPreprocessor {
 					speechSegments: result.segments.length
 				});
 
-				return processedWav;
+				options.onTimeline?.(speechTimeline(result.segments, sampleRate, audioData.length, actualRangeStart));
+				options.onProcessedAudio?.(this.toProcessedAudio(result.processedAudio, sampleRate));
+				return output;
 			}
 
 			// ローカルVADが利用できない場合のフォールバック処理
@@ -243,7 +253,11 @@ export class VADPreprocessor {
 			// 範囲が適用されている場合は結果をWAVにエンコードして返す
 			if (rangeApplied) {
 				this.logger.debug('Encoding trimmed audio to WAV for fallback path');
-				return await this.audioConverter.encodeToWAV(processedAudioData, sampleRate, options.signal);
+				const trimmedWav = options.reusePcm && options.onProcessedAudio
+					? audioBuffer
+					: await this.audioConverter.encodeToWAV(processedAudioData, sampleRate, options.signal);
+				options.onProcessedAudio?.(this.toProcessedAudio(processedAudioData, sampleRate));
+				return trimmedWav;
 			}
 
 			// それ以外の場合は元のバッファを返す
@@ -268,6 +282,10 @@ export class VADPreprocessor {
 			// フォールバック時は元のバッファを返す
 			return audioBuffer ?? new ArrayBuffer(0);
 		}
+	}
+
+	private toProcessedAudio(pcmData: Float32Array, sampleRate: number): ProcessedAudio {
+		return { pcmData, sampleRate, duration: pcmData.length / sampleRate, channels: 1 };
 	}
 
 	/**

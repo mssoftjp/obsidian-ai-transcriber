@@ -266,12 +266,9 @@ export abstract class ChunkingService {
 
 				// Adjust each target position to nearest VAD boundary within a reasonable window
 				const adjustedPositions = targetPositions.map((target, index) => {
-					// For first and last positions, keep them fixed
+					// These are chunk starts. The last entry still has audio to encode.
 					if (index === 0) {
 						return 0;
-					}
-					if (index === targetPositions.length - 1) {
-						return audio.duration;
 					}
 
 					// Find nearest VAD boundary within +/- 5 seconds of target
@@ -315,31 +312,43 @@ export abstract class ChunkingService {
 		targetPositions: number[],
 		signal?: AbortSignal
 	): Promise<number[]> {
-		const silenceThreshold = 0.01;
-		const windowSize = audio.sampleRate * 5; // 5 second window
-
+		const { pcmData, sampleRate } = audio;
+		// Keep independent start/end shifts smaller than the overlap.
+		const radiusSeconds = Math.min(5, this.config.constraints.recommendedOverlapSeconds / 6);
+		const radius = Math.round(sampleRate * radiusSeconds);
+		const minPause = Math.round(sampleRate * 0.18);
 		const boundaries: number[] = [];
 		for (const targetTime of targetPositions) {
 			throwIfAborted(signal);
-			const targetSample = Math.floor(targetTime * audio.sampleRate);
-			const startSample = Math.max(0, targetSample - windowSize);
-			const endSample = Math.min(audio.pcmData.length, targetSample + windowSize);
-
-			let bestPosition = targetSample;
-			let lowestEnergy = Infinity;
-
-			// Find position with lowest energy (most silence)
-			for (let i = startSample; i < endSample - audio.sampleRate; i += audio.sampleRate / 10) {
-				await yieldToEventLoop(signal);
-				const energy = this.calculateEnergyRange(audio.pcmData, i, i + audio.sampleRate);
-
-				if (energy < lowestEnergy && energy < silenceThreshold) {
-					lowestEnergy = energy;
-					bestPosition = i;
-				}
+			if (targetTime === 0) {
+				boundaries.push(0);
+				continue;
 			}
-
-			boundaries.push(bestPosition / audio.sampleRate);
+			// Prefer a phrase break over a brief dip within a word. Scan each
+			// sample once and yield between cuts, not once per candidate.
+			await yieldToEventLoop(signal);
+			const target = Math.round(targetTime * sampleRate);
+			const start = Math.max(0, target - radius);
+			const end = Math.min(pcmData.length, target + radius);
+			let quietStart = start;
+			let best = target;
+			let bestScore = -Infinity;
+			for (let i = start; i <= end; i++) {
+				if (i < end && Math.abs(pcmData[i] ?? 0) < 0.01) {
+					continue;
+				}
+				const length = i - quietStart;
+				if (length >= minPause) {
+					const midpoint = quietStart + Math.floor(length / 2);
+					const score = Math.min(length, sampleRate * 0.55) - Math.abs(midpoint - target) * 0.004;
+					if (score > bestScore) {
+						bestScore = score;
+						best = midpoint;
+					}
+				}
+				quietStart = i + 1;
+			}
+			boundaries.push(best / sampleRate);
 		}
 		return boundaries;
 	}

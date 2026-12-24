@@ -45,6 +45,7 @@ export interface APITranscriptionSettings {
 	model: TranscriptionModel;
 	/** Preferred Voice Activity Detection mode */
 	vadMode: VADMode;
+	saveUploadData?: boolean;
 
 	// Post-processing settings
 	postProcessingEnabled: boolean; // Enable AI-powered post-processing
@@ -70,7 +71,7 @@ export const DEFAULT_API_SETTINGS: APITranscriptionSettings = {
 	openaiApiKey: '',
 	model: DEFAULT_TRANSCRIPTION_MODEL,
 	vadMode: 'disabled',
-
+	saveUploadData: false,
 
 	// Post-processing settings
 	postProcessingEnabled: false, // Disabled by default

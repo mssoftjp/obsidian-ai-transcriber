@@ -82,7 +82,10 @@ export function assertDecodedMediaWithinBudget(
 	if (channels > CLIENT_MEDIA_BUDGET.maxChannels) {
 		throw new MediaWorkBudgetError('Decoded media exceeds the client-processing channel limit');
 	}
-	const workingSetLimit = workingDuration < duration
+	// At native target rate the desktop pipeline can reuse mono PCM without
+	// resampling or rendering another full WAV. Allow the bounded-range budget.
+	const nativeRate = sampleRate === targetSampleRate && targetSampleRate === 16_000 && channels <= 2;
+	const workingSetLimit = nativeRate || workingDuration < duration
 		? CLIENT_MEDIA_BUDGET.maxRangeWorkingSetBytes
 		: CLIENT_MEDIA_BUDGET.maxWorkingSetBytes;
 	if (projectedBytes > workingSetLimit) {

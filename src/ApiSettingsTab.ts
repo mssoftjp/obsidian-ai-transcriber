@@ -8,7 +8,7 @@ import { FolderSuggestModal } from './ui/FolderSuggestModal';
 import { PathUtils } from './utils/PathUtils';
 
 import type AITranscriberPlugin from './main-api';
-import type { App, SettingDefinitionItem, TextComponent } from 'obsidian';
+import type { App, DropdownComponent, SettingDefinitionItem, TextComponent } from 'obsidian';
 
 interface SettingsRowDefinition {
 	name: string;
@@ -59,8 +59,18 @@ export class APISettingsTab extends PluginSettingTab {
 			{
 				name: t('settings.model.name'),
 				desc: t('settings.model.desc'),
-				aliases: ['GPT Transcribe', 'Whisper', 'GPT-4o'],
+				aliases: ['GPT Transcribe', 'Whisper'],
 				render: setting => SettingsUIBuilder.configureModelSetting(
+					setting,
+					this.plugin.settings,
+					async () => this.plugin.saveSettings()
+				)
+			},
+			{
+				name: t('settings.saveUploadData.name'),
+				desc: t('settings.saveUploadData.desc'),
+				aliases: ['GPT Transcribe', 'Opus', 'WAV', 'FLAC'],
+				render: setting => SettingsUIBuilder.configureSaveUploadDataSetting(
 					setting,
 					this.plugin.settings,
 					async () => this.plugin.saveSettings()
@@ -117,21 +127,25 @@ export class APISettingsTab extends PluginSettingTab {
 	}
 
 	private configureLanguageSetting(setting: Setting): void {
+		const languageState: { dropdown?: DropdownComponent } = {};
 		setting
 			.setName(t('settings.language.name'))
 			.setDesc(this.getLanguageDescription())
-			.addDropdown(dropdown => dropdown
-				.addOption('auto', t('settings.language.autoDetect'))
-				.addOption('ja', t('settings.language.options.ja'))
-				.addOption('en', t('settings.language.options.en'))
-				.addOption('zh', t('settings.language.options.zh'))
-				.addOption('ko', t('settings.language.options.ko'))
-				.setValue(this.plugin.settings.language)
-				.onChange(async (value) => {
-					this.plugin.settings.language = value;
-					await this.plugin.saveSettings();
-					this.updateDictionaryDesc?.();
-				}))
+			.addDropdown(dropdown => {
+				languageState.dropdown = dropdown;
+				dropdown
+					.addOption('auto', t('settings.language.autoDetect'))
+					.addOption('ja', t('settings.language.options.ja'))
+					.addOption('en', t('settings.language.options.en'))
+					.addOption('zh', t('settings.language.options.zh'))
+					.addOption('ko', t('settings.language.options.ko'))
+					.setValue(this.plugin.settings.language)
+					.onChange(async (value) => {
+						this.plugin.settings.language = value;
+						await this.plugin.saveSettings();
+						this.updateDictionaryDesc?.();
+					});
+			})
 			.addExtraButton(button => button
 				.setIcon('reset')
 				.setTooltip(t('settings.language.useObsidianLang'))
@@ -141,6 +155,7 @@ export class APISettingsTab extends PluginSettingTab {
 						return;
 					}
 					this.plugin.settings.language = language;
+					languageState.dropdown?.setValue(language);
 					await this.plugin.saveSettings();
 					this.updateDictionaryDesc?.();
 					new Notice(t('notices.languageSet', { language }));

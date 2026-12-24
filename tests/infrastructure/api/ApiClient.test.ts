@@ -13,6 +13,12 @@ class TestApiClient extends ApiClient {
 		return this.get('/test', undefined, signal);
 	}
 
+	upload(signal?: AbortSignal): Promise<unknown> {
+		const form = new FormData();
+		form.append('model', 'gpt-transcribe');
+		return this.post('/audio/transcriptions', form, {}, signal);
+	}
+
 	protected override getTimerWindow(): Window {
 		return globalThis as unknown as Window;
 	}
@@ -83,6 +89,79 @@ describe('transcription rate-limit recovery', () => {
 	beforeEach(() => { jest.useFakeTimers(); jest.mocked(requestUrl).mockReset(); });
 	afterEach(() => { jest.useRealTimers(); });
 
+	function deferUpload() {
+		let resolve!: (response: ReturnType<typeof reply>) => void;
+		let reject!: (error: Error) => void;
+		const pending = new Promise((accept, fail) => { resolve = accept; reject = fail; });
+		jest.mocked(requestUrl).mockReturnValueOnce(pending as ReturnType<typeof requestUrl>);
+		return { resolve, reject };
+	}
+
+	it('counts timed-out transports across jobs and starts one upload per released slot', async () => {
+		const first = deferUpload();
+		const second = deferUpload();
+		const third = deferUpload();
+		jest.mocked(requestUrl).mockResolvedValue(reply(200));
+		const api = client();
+		const expired = Promise.allSettled([api.upload(), api.upload()]);
+		await jest.advanceTimersByTimeAsync(10000);
+		expect(await expired).toMatchObject(Array(2).fill({ status: 'rejected', reason: { name: 'ApiTimeoutError' } }));
+		const restarted = client();
+		const next = Promise.all([restarted.upload(), restarted.upload()]);
+		await jest.advanceTimersByTimeAsync(1);
+		expect(requestUrl).toHaveBeenCalledTimes(2);
+		first.reject(new Error('late failure'));
+		await jest.advanceTimersByTimeAsync(1);
+		expect(requestUrl).toHaveBeenCalledTimes(3);
+		second.resolve(reply(200));
+		await jest.advanceTimersByTimeAsync(1);
+		expect(requestUrl).toHaveBeenCalledTimes(4);
+		third.resolve(reply(200));
+		await expect(next).resolves.toEqual([{ text: 'ok' }, { text: 'ok' }]);
+		expect(jest.getTimerCount()).toBe(0);
+	});
+
+	it('bounds waiting behind cancelled transports and never sends abandoned uploads', async () => {
+		const first = deferUpload();
+		const second = deferUpload();
+		const api = client();
+		const running = new AbortController();
+		const cancelled = Promise.allSettled([api.upload(running.signal), api.upload(running.signal)]);
+		await jest.advanceTimersByTimeAsync(1);
+		expect(requestUrl).toHaveBeenCalledTimes(2);
+		running.abort();
+		expect(await cancelled).toMatchObject(Array(2).fill({ status: 'rejected', reason: { name: 'RequestCancelledError' } }));
+		const queued = new AbortController();
+		const stopped = api.upload(queued.signal);
+		const expired = api.upload().catch((error: unknown) => error);
+		await jest.advanceTimersByTimeAsync(1);
+		queued.abort();
+		await expect(stopped).rejects.toMatchObject({ name: 'RequestCancelledError' });
+		await jest.advanceTimersByTimeAsync(10000);
+		expect(await expired).toMatchObject({ name: 'ApiTimeoutError' });
+		first.resolve(reply(200));
+		second.resolve(reply(200));
+		await jest.advanceTimersByTimeAsync(1);
+		expect(requestUrl).toHaveBeenCalledTimes(2);
+		expect(jest.getTimerCount()).toBe(0);
+	});
+
+	it('applies the shared cooldown before reusing a slot released by a 429', async () => {
+		const first = deferUpload();
+		const second = deferUpload();
+		jest.mocked(requestUrl).mockResolvedValue(reply(200));
+		const api = client();
+		const results = Promise.all([api.upload(), api.upload(), api.upload()]);
+		await jest.advanceTimersByTimeAsync(1);
+		first.resolve(reply(429, { 'retry-after': '3' }));
+		second.resolve(reply(200));
+		await jest.advanceTimersByTimeAsync(2999);
+		expect(requestUrl).toHaveBeenCalledTimes(2);
+		await jest.advanceTimersByTimeAsync(1);
+		await expect(results).resolves.toHaveLength(3);
+		expect(requestUrl).toHaveBeenCalledTimes(4);
+	});
+
 	it.each(['Retry-After', 'rEtRy-AfTeR'])('honors %s before retrying a rejected request', async header => {
 		jest.mocked(requestUrl).mockResolvedValueOnce(reply(429, { [header]: '3' }, 'rate_limit_exceeded'))
 			.mockResolvedValueOnce(reply(200));
@@ -92,6 +171,25 @@ describe('transcription rate-limit recovery', () => {
 		await jest.advanceTimersByTimeAsync(1);
 		await expect(result).resolves.toEqual({ text: 'ok' });
 		expect(requestUrl).toHaveBeenCalledTimes(2);
+	});
+
+	it('handles slow_down and prefers retry-after-ms to Retry-After', async () => {
+		jest.mocked(requestUrl).mockResolvedValueOnce(reply(429, {
+			'Retry-After-Ms': '3500', 'Retry-After': '10'
+		}, 'slow_down', 'rate_limit_error')).mockResolvedValueOnce(reply(200));
+		const result = client().upload();
+		await jest.advanceTimersByTimeAsync(3499);
+		expect(requestUrl).toHaveBeenCalledTimes(1);
+		await jest.advanceTimersByTimeAsync(1);
+		await expect(result).resolves.toEqual({ text: 'ok' });
+	});
+
+	it('does not replay a rejected upload when the server forbids retries', async () => {
+		jest.mocked(requestUrl).mockResolvedValue(reply(429, {
+			'X-Should-Retry': 'false', 'Retry-After': '3'
+		}, 'slow_down', 'rate_limit_error'));
+		await expect(client().upload()).rejects.toMatchObject({ status: 429, code: 'slow_down' });
+		expect(requestUrl).toHaveBeenCalledTimes(1);
 	});
 
 	it('honors an HTTP-date Retry-After', async () => {
@@ -217,5 +315,97 @@ describe.each([TimedGPTClient, TimedWhisperClient])('%s production retry configu
 		await jest.advanceTimersByTimeAsync(1);
 		await expect(result).resolves.toBe(true);
 		expect(requestUrl).toHaveBeenCalledTimes(2);
+	});
+});
+
+describe('audio transcription HTTP boundary', () => {
+	const chunk = {
+		id: 1, data: Uint8Array.of(0, 255, 13, 10).buffer, startTime: 20, endTime: 30,
+		hasOverlap: false, overlapDuration: 0
+	};
+	const reply = (json: unknown) => ({
+		status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' },
+		json, text: JSON.stringify(json), arrayBuffer: new ArrayBuffer(0)
+	});
+	const multipart = async () => {
+		expect(requestUrl).toHaveBeenCalledTimes(1);
+		const request = jest.mocked(requestUrl).mock.calls[0]?.[0];
+		if (!request || typeof request === 'string' || !request.body) {
+			throw new Error('Missing request body');
+		}
+		expect(request.url).toBe('https://api.openai.com/v1/audio/transcriptions');
+		expect(request.method).toBe('POST');
+		expect(typeof request.body).not.toBe('string');
+		const headers = new Headers(request.headers);
+		expect(headers.get('content-type')).toMatch(/^multipart\/form-data; boundary=/);
+		return new Response(request.body, { headers }).formData();
+	};
+
+	beforeEach(() => { jest.mocked(requestUrl).mockReset(); });
+
+	it.each(['auto', 'ja'])('encodes only recorded GPT fields for %s', async language => {
+		jest.mocked(requestUrl).mockResolvedValue(reply({ text: 'hello' }));
+		const result = await new TimedGPTClient('test').transcribe(chunk, { language }, {
+			gpt4o: { responseFormat: 'json', customPrompt: language === 'auto' ? '  ' : ' 用語 ' }
+		});
+		expect(result.success).toBe(true);
+		const form = await multipart();
+		const keys: string[] = [];
+		form.forEach((_, key) => keys.push(key));
+		expect(keys.sort()).toEqual(language === 'auto'
+			? ['file', 'model', 'response_format']
+			: ['file', 'languages[]', 'model', 'prompt', 'response_format']);
+		expect(form.get('model')).toBe('gpt-transcribe');
+		expect(form.get('response_format')).toBe('json');
+		expect(form.getAll('languages[]')).toEqual(language === 'auto' ? [] : ['ja']);
+		expect(form.get('prompt')).toBe(language === 'auto' ? null : '用語');
+		const file = form.get('file');
+		if (!file || typeof file === 'string') {
+			throw new Error('Missing audio file');
+		}
+		expect(file.name).toBe('chunk_1.wav');
+		expect(file.type).toBe('audio/wav');
+		expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array(chunk.data));
+	});
+
+	it('retains the Whisper segment contract and applies offsets once', async () => {
+		jest.mocked(requestUrl).mockResolvedValue(reply({
+			text: 'hello', segments: [{ text: 'hello', start: 1, end: 2 }]
+		}));
+		const result = await new TimedWhisperClient('test').transcribe(chunk, { language: 'auto' }, {
+			whisper: { responseFormat: 'verbose_json', timestampGranularities: ['segment'] }
+		});
+		expect(result.segments).toEqual([{ text: 'hello', start: 21, end: 22 }]);
+		const form = await multipart();
+		expect(form.get('model')).toBe('whisper-1');
+		expect(form.get('language')).toBeNull();
+		expect(form.get('response_format')).toBe('verbose_json');
+		expect(form.getAll('timestamp_granularities[]')).toEqual(['segment']);
+		expect(form.has('timestamp_granularities')).toBe(false);
+	});
+
+	describe.each([TimedGPTClient, TimedWhisperClient])('%s response handling', Client => {
+		it.each([null, {}, { text: null }, { text: 1 }, 'unexpected'])('rejects malformed JSON %j', async json => {
+			jest.mocked(requestUrl).mockResolvedValue(reply(json));
+			await expect(new Client('test').transcribe(chunk, { language: 'auto' }))
+				.resolves.toMatchObject({ success: false, error: expect.stringMatching(/text string/) });
+		});
+
+		it('accepts silence', async () => {
+			jest.mocked(requestUrl).mockResolvedValue(reply({ text: '', segments: [] }));
+			await expect(new Client('test').transcribe(chunk, { language: 'auto', timestamps: true }))
+				.resolves.toMatchObject({ success: true, text: '' });
+		});
+
+		it('propagates cancellation while waiting for the response', async () => {
+			const controller = new AbortController();
+			jest.mocked(requestUrl).mockImplementationOnce(() => {
+				controller.abort();
+				return new Promise(() => undefined) as ReturnType<typeof requestUrl>;
+			});
+			await expect(new Client('test').transcribe(chunk, { language: 'auto', signal: controller.signal }))
+				.rejects.toMatchObject({ name: 'RequestCancelledError' });
+			expect(requestUrl).toHaveBeenCalledTimes(1);
+		});
 	});
 });

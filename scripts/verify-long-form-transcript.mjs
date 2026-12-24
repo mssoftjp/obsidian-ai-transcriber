@@ -4,15 +4,26 @@ import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 const EXPECTED_IDS = Array.from({ length: 20 }, (_, index) => String(1001 + index));
+// Only accept the spoken forms for the identifiers in this fixture.
+const SPOKEN_IDS = new Map(EXPECTED_IDS.map((id, index) => {
+  const number = index + 1;
+  const tens = number === 20 ? '二十' : number >= 10 ? '十' : '';
+  return ['千' + tens + ('一二三四五六七八九'[number % 10 - 1] ?? ''), id];
+}));
 
 export function verifyTranscript(text) {
   const failures = [];
   let previousPosition = -1;
+  // The closing sentence repeats the endpoints, and filenames can contain digits.
+  const markers = [...text.normalize('NFKC').matchAll(/識別番号\s*は[\s、,:]*(\d+|千[一二三四五六七八九十]+)\s*です/gu)]
+    .map((match) => SPOKEN_IDS.get(match[1]) ?? match[1]);
 
   for (const id of EXPECTED_IDS) {
-    const position = text.indexOf(id);
+    const position = markers.indexOf(id);
     if (position === -1) {
       failures.push(`識別番号 ${id} がありません。`);
+    } else if (markers.lastIndexOf(id) !== position) {
+      failures.push(`識別番号 ${id} が重複しています。`);
     } else if (position <= previousPosition) {
       failures.push(`識別番号 ${id} の順序が正しくありません。`);
     } else {

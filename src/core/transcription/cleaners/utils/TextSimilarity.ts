@@ -1,4 +1,8 @@
 export function normalizeForComparison(text: string): string {
+  // Signs, separators and unit capitalization can change the meaning of a measurement.
+  if (/\p{N}/u.test(text)) {
+    return text.trim().normalize('NFC');
+  }
   const normalized = text.trim().normalize('NFKC').toLowerCase();
   let out = '';
 
@@ -23,36 +27,4 @@ export function normalizeForComparison(text: string): string {
   }
 
   return out;
-}
-
-/**
- * Character-inclusion similarity (fast and conservative).
- * Counts how many characters from the shorter string appear somewhere in the longer string.
- */
-export function calculateInclusionSimilarity(a: string, b: string): number {
-  const longer = a.length >= b.length ? a : b;
-  const shorter = a.length >= b.length ? b : a;
-  if (longer.length === 0) {
-    return 1;
-  }
-
-  const longerChars = new Set(longer);
-  let matches = 0;
-  for (let i = 0; i < shorter.length; i++) {
-    const ch = shorter[i];
-    if (ch && longerChars.has(ch)) {
-      matches++;
-    }
-  }
-  return matches / longer.length;
-}
-
-export function areSimilarNormalizedText(a: string, b: string, threshold: number): boolean {
-  if (a === b) {
-    return true;
-  }
-  if (!a || !b) {
-    return false;
-  }
-  return calculateInclusionSimilarity(a, b) >= threshold;
 }

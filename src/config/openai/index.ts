@@ -4,7 +4,7 @@
  */
 
 import {
-	TRANSCRIPTION_MODEL_PROFILES,
+	SELECTABLE_TRANSCRIPTION_MODEL_PROFILES,
 	getTranscriptionModelProfile
 } from '../TranscriptionModelProfiles';
 
@@ -14,26 +14,23 @@ export * from './WhisperConfig';
 // OpenAI file-transcription API
 export * from './GPT4oTranscribeConfig';
 
-// Realtime API (WebSocket streaming)
-export * from './RealtimeApiConfig';
-
 // Post-processing configuration
 export * from './PostProcessingConfig';
 
 // Common types and utilities
 export interface OpenAIModel {
 	id: string;
-	type: 'transcription' | 'chat' | 'realtime';
+	type: 'transcription' | 'chat';
 	displayName: string;
 	endpoint: string;
 	costPerMinute?: number;
 }
 
 /**
- * Get all available OpenAI models
+ * Get the OpenAI transcription models available for selection
  */
 export function getAvailableModels(): OpenAIModel[] {
-	return TRANSCRIPTION_MODEL_PROFILES.map(profile => ({
+	return SELECTABLE_TRANSCRIPTION_MODEL_PROFILES.map(profile => ({
 		id: profile.id,
 		type: 'transcription',
 		displayName: profile.displayName,

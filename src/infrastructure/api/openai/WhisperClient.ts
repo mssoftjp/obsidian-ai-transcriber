@@ -9,7 +9,7 @@ import {
 	buildWhisperRequest
 } from '../../../config/openai/WhisperConfig';
 import { Logger } from '../../../utils/Logger';
-import { ApiClient } from '../ApiClient';
+import { ApiClient, RequestCancelledError } from '../ApiClient';
 
 import type {
 	WhisperTranscriptionParams,
@@ -37,8 +37,12 @@ interface WhisperResponse {
 			word: string;
 			start: number;
 			end: number;
-		}>;
-	}>;
+		} | null>;
+	} | null>;
+}
+
+function validInterval({ start, end }: { start: number; end: number }): boolean {
+	return Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start;
 }
 
 export class WhisperClient extends ApiClient {
@@ -64,8 +68,8 @@ export class WhisperClient extends ApiClient {
 		chunk: AudioChunk,
 		options: TranscriptionOptions,
 		modelOptions?: ModelSpecificOptions
-		): Promise<TranscriptionResult> {
-			const formData = new FormData();
+	): Promise<TranscriptionResult> {
+		const formData = new FormData();
 
 		// Create file from chunk data
 		const fileExtension = chunk.fileExtension ?? 'wav';
@@ -74,20 +78,22 @@ export class WhisperClient extends ApiClient {
 		const file = new File([chunk.data], fileName, { type: mimeType });
 		formData.append('file', file);
 
-			// Build request parameters using the new config
-			const requestInput: Partial<WhisperTranscriptionParams> = {
-				response_format: modelOptions?.whisper?.responseFormat || WHISPER_CONFIG.defaults.response_format
-			};
-			if (options.language !== 'auto') {
-				requestInput.language = options.language;
-			}
-			const granularities = modelOptions?.whisper?.timestampGranularities;
-			if (granularities && granularities.length > 0) {
-				requestInput.timestamp_granularities = granularities;
-			}
-
-			const requestParams = buildWhisperRequest(requestInput, chunk.id === 0); // isFirstChunk
-
+		const whisper = modelOptions?.whisper;
+		const granularities = whisper?.timestampGranularities;
+		// The workflow also sets timestamps for legacy profiles without segment support.
+		const requireSegments = whisper ? granularities?.includes('segment') ?? false : options.timestamps === true;
+		const requestInput: Partial<WhisperTranscriptionParams> = {
+			response_format: requireSegments ? 'verbose_json' : whisper?.responseFormat ?? WHISPER_CONFIG.defaults.response_format
+		};
+		if (options.language !== 'auto') {
+			requestInput.language = options.language;
+		}
+		if (granularities?.length) {
+			requestInput.timestamp_granularities = granularities;
+		} else if (requireSegments) {
+			requestInput.timestamp_granularities = ['segment'];
+		}
+		const requestParams = buildWhisperRequest(requestInput, chunk.id === 0);
 
 		// Append all parameters to FormData
 		const requestEntries = Object.entries(requestParams) as Array<
@@ -127,25 +133,14 @@ export class WhisperClient extends ApiClient {
 				}
 			});
 
-			const response = await this.post<WhisperResponse | string>(
+			const response = await this.post<WhisperResponse | string | null>(
 				'/audio/transcriptions',
 				formData,
 				{},
 				options.signal
 			);
 
-			this.logger.debug('Whisper API response type', {
-				chunkId: chunk.id,
-				responseType: typeof response,
-				hasSegments: typeof response === 'object' && 'segments' in response,
-				segmentsCount: typeof response === 'object' && response.segments?.length,
-				// Log first few segments for debugging
-				sampleSegments: typeof response === 'object' && response.segments
-					? response.segments.slice(0, 2).map(s => ({ start: s.start, end: s.end, textLength: s.text.length }))
-					: null
-			});
-
-			const result = this.parseResponse(response, chunk);
+			const result = this.parseResponse(response, chunk, requestParams.response_format, requireSegments);
 
 			const elapsedTime = performance.now() - startTime;
 			this.logger.debug('Whisper transcription completed', {
@@ -159,6 +154,9 @@ export class WhisperClient extends ApiClient {
 			return result;
 
 		} catch (error) {
+			if (error instanceof RequestCancelledError || options.signal?.aborted) {
+				throw error;
+			}
 			this.logger.error('Whisper transcription failed', {
 				chunkId: chunk.id,
 				error: error instanceof Error ? error.message : 'Unknown error'
@@ -178,52 +176,64 @@ export class WhisperClient extends ApiClient {
 	/**
 	 * Parse Whisper API response
 	 */
-		private parseResponse(response: WhisperResponse | string, chunk: AudioChunk): TranscriptionResult {
-			// Handle text-only response format
-			if (typeof response === 'string') {
-				return {
-					id: chunk.id,
-					text: response,
-					startTime: chunk.startTime,
-					endTime: chunk.endTime,
-					success: true
-				};
-			}
+	private parseResponse(
+		response: WhisperResponse | string | null,
+		chunk: AudioChunk,
+		format: string,
+		requireSegments: boolean
+	): TranscriptionResult {
+		if (typeof response === 'string' && format === 'text') {
+			response = { text: response };
+		}
+		if (typeof response !== 'object' || typeof response?.text !== 'string') {
+			throw new Error('Invalid Whisper response: expected a text string');
+		}
+		if (response.segments !== undefined && !Array.isArray(response.segments)) {
+			throw new Error('Invalid Whisper segments');
+		}
 
-			// Handle verbose_json response format
-			// Adjust timestamps based on chunk offset
-			const segments = response.segments?.flatMap(segment => {
-				const mapped: TranscriptionSegment = {
-					text: segment.text,
-					start: segment.start + chunk.startTime,
-					end: segment.end + chunk.startTime
-				};
-				if (segment.words) {
-					mapped.words = segment.words.map(word => ({
+		const segments = response.segments?.map((segment): TranscriptionSegment => {
+			if (typeof segment?.text !== 'string' || !validInterval(segment)) {
+				throw new Error('Invalid Whisper segment timestamps or text');
+			}
+			const mapped: TranscriptionSegment = {
+				text: segment.text,
+				start: segment.start + chunk.startTime,
+				end: segment.end + chunk.startTime
+			};
+			if (segment.words !== undefined) {
+				mapped.words = segment.words.map(word => {
+					if (typeof word?.word !== 'string' || !validInterval(word)) {
+						throw new Error('Invalid Whisper word timestamps or text');
+					}
+					return {
 						word: word.word,
 						start: word.start + chunk.startTime,
 						end: word.end + chunk.startTime
-					}));
-				}
-				return [mapped];
-			});
-
-			const result: TranscriptionResult = {
-				id: chunk.id,
-				text: response.text || '',
-				startTime: chunk.startTime,
-				endTime: chunk.endTime,
-				success: true
-			};
-			if (segments && segments.length > 0) {
-				result.segments = segments;
+					};
+				});
 			}
-			if (response.language) {
-				result.language = response.language;
-			}
-
-			return result;
+			return mapped;
+		});
+		if (requireSegments && response.text.trim() && !segments?.some(segment => segment.text.trim())) {
+			throw new Error('Missing Whisper segment timestamps');
 		}
+
+		const result: TranscriptionResult = {
+			id: chunk.id,
+			text: response.text,
+			startTime: chunk.startTime,
+			endTime: chunk.endTime,
+			success: true
+		};
+		if (segments?.length) {
+			result.segments = segments;
+		}
+		if (typeof response.language === 'string' && response.language) {
+			result.language = response.language;
+		}
+		return result;
+	}
 
 	/**
 	 * Test connection to OpenAI API

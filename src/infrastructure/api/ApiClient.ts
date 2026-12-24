@@ -65,6 +65,10 @@ interface ApiErrorResponseBody {
 export abstract class ApiClient {
 	protected config: Required<ApiConfig>;
 	private nextRequestAt = 0;
+	// A cancelled job can still own live requestUrl transports when the next client starts.
+	private static activeUploads = 0;
+	private static readonly maxUploads = 2;
+	private static readonly uploadWaiters = new Set<() => void>();
 	private rateLimitError?: ApiError;
 	private readonly maxAutomaticWait = 60000;
 	private readonly defaultMaxRetries = 3;
@@ -163,56 +167,23 @@ export abstract class ApiClient {
 		options: RequestInit,
 		retryCount = 0,
 		waitedMs = 0
-		): Promise<T> {
-			try {
-				// Handle different body types for requestUrl
-				let body: string | ArrayBuffer | undefined;
-				const headers = options.headers as Record<string, string>;
+	): Promise<T> {
+		try {
+			if (options.signal?.aborted) {
+				throw new RequestCancelledError();
+			}
+			let body: string | ArrayBuffer | undefined;
+			const headers = options.headers as Record<string, string>;
 
-				if (options.body instanceof FormData) {
-				// Convert FormData to ArrayBuffer for requestUrl compatibility
-				const boundary = `----ObsidianBoundary${Date.now()}`;
-				const chunks: Uint8Array[] = [];
-				const encoder = new TextEncoder();
-
-				// Build multipart/form-data manually
-				const formData = options.body;
-				const fields: Array<[string, FormDataEntryValue]> = [];
-				formData.forEach((value, key) => {
-					fields.push([key, value]);
-				});
-
-				for (const [key, value] of fields) {
-					chunks.push(encoder.encode(`--${boundary}\r\n`));
-
-					if (value instanceof File) {
-						// Handle file fields
-						chunks.push(encoder.encode(`Content-Disposition: form-data; name="${key}"; filename="${value.name}"\r\n`));
-						chunks.push(encoder.encode(`Content-Type: ${value.type || 'application/octet-stream'}\r\n\r\n`));
-						chunks.push(new Uint8Array(await value.arrayBuffer()));
-						chunks.push(encoder.encode('\r\n'));
-					} else {
-						// Handle text fields
-						chunks.push(encoder.encode(`Content-Disposition: form-data; name="${key}"\r\n\r\n`));
-						chunks.push(encoder.encode(String(value)));
-						chunks.push(encoder.encode('\r\n'));
-					}
+			if (options.body instanceof FormData) {
+				// Use the platform encoder for multipart boundaries and filename escaping.
+				const multipart = new Response(options.body);
+				const contentType = multipart.headers.get('content-type');
+				if (!contentType) {
+					throw new Error('Missing multipart content type');
 				}
-
-				// Add final boundary
-				chunks.push(encoder.encode(`--${boundary}--\r\n`));
-
-				// Combine all chunks into a single ArrayBuffer
-				const totalLength = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-				const combined = new Uint8Array(totalLength);
-				let offset = 0;
-				for (const chunk of chunks) {
-					combined.set(chunk, offset);
-					offset += chunk.length;
-				}
-
-				body = combined.buffer;
-				headers['Content-Type'] = `multipart/form-data; boundary=${boundary}`;
+				body = await multipart.arrayBuffer();
+				headers['Content-Type'] = contentType;
 			} else {
 				// For non-FormData requests
 				body = options.body as string | ArrayBuffer;
@@ -239,18 +210,32 @@ export abstract class ApiClient {
 				throw new RequestCancelledError();
 			}
 
-			// Recheck after each wait: another in-flight chunk can extend cooldown.
-			while (this.config.retryMode === 'rate-limit-only' && this.nextRequestAt > Date.now()) {
+			const upload = options.body instanceof FormData;
+			let deadline = Date.now() + this.config.timeout;
+			// Recheck both conditions after every wait, including a slot freed by a 429.
+			for (;;) {
 				const cooldown = this.nextRequestAt - Date.now();
-				if (cooldown > this.maxAutomaticWait - waitedMs && this.rateLimitError) {
-					throw this.rateLimitError;
+				if (this.config.retryMode === 'rate-limit-only' && cooldown > 0) {
+					if (cooldown > this.maxAutomaticWait - waitedMs && this.rateLimitError) {
+						throw this.rateLimitError;
+					}
+					await this.delay(cooldown, options.signal ?? undefined);
+					waitedMs += cooldown;
+					deadline += cooldown;
+				} else if (upload && ApiClient.activeUploads >= ApiClient.maxUploads) {
+					const remaining = deadline - Date.now();
+					if (remaining <= 0) {
+						throw new ApiTimeoutError(this.config.timeout);
+					}
+					await this.waitForUpload(remaining, options.signal ?? undefined);
+				} else {
+					break;
 				}
-				await this.delay(cooldown, options.signal ?? undefined);
-				waitedMs += cooldown;
 			}
 
 			const response = await this.requestWithBoundary(
 				requestParams,
+				upload,
 				options.signal ?? undefined
 			);
 
@@ -263,7 +248,8 @@ export abstract class ApiClient {
 						const delay = this.rateLimitDelay(response, retryCount);
 						this.nextRequestAt = Math.max(this.nextRequestAt, Date.now() + delay);
 						this.rateLimitError = this.createApiError(error);
-						if (retryCount < this.config.maxRetries && delay <= this.maxAutomaticWait - waitedMs) {
+						const retryAllowed = this.responseHeader(response, 'x-should-retry')?.toLowerCase() !== 'false';
+						if (retryAllowed && retryCount < this.config.maxRetries && delay <= this.maxAutomaticWait - waitedMs) {
 							return this.executeWithRetry<T>(url, options, retryCount + 1, waitedMs);
 						}
 					}
@@ -276,9 +262,9 @@ export abstract class ApiClient {
 			}
 
 			// Parse response based on content type
-			const contentType = response.headers['content-type'] || response.headers['Content-Type'];
+			const contentType = Object.entries(response.headers).find(([key]) => key.toLowerCase() === 'content-type')?.[1];
 
-			const responseData: unknown = contentType?.includes('application/json')
+			const responseData: unknown = contentType?.toLowerCase().includes('application/json')
 				? response.json
 				: response.text;
 
@@ -334,17 +320,25 @@ export abstract class ApiClient {
 		const code = error.code;
 		const type = details?.type;
 		// Quota, billing and unknown explicit error codes require user action.
-		if (code && code !== 'rate_limit_exceeded') {
+		if (code && code !== 'rate_limit_exceeded' && code !== 'slow_down') {
 			return false;
 		}
 		return type === undefined || type === null || type === 'rate_limit_exceeded'
-			|| type === 'requests' || type === 'tokens';
+			|| type === 'rate_limit_error' || type === 'requests' || type === 'tokens';
+	}
+
+	private responseHeader(response: RequestUrlResponse, name: string): string | undefined {
+		return Object.entries(response.headers).find(([key]) => key.toLowerCase() === name)?.[1]?.trim();
 	}
 
 	private rateLimitDelay(response: RequestUrlResponse, retryCount: number): number {
-		const value = Object.entries(response.headers).find(([key]) => key.toLowerCase() === 'retry-after')?.[1];
+		const milliseconds = this.responseHeader(response, 'retry-after-ms');
+		const value = this.responseHeader(response, 'retry-after');
 		const fallback = this.config.retryDelay * Math.pow(2, retryCount) + Math.random() * 250;
-		if (!value?.trim()) {
+		if (milliseconds && Number.isFinite(Number(milliseconds)) && Number(milliseconds) >= 0) {
+			return Math.max(fallback, Number(milliseconds));
+		}
+		if (!value) {
 			return fallback;
 		}
 		const seconds = Number(value);
@@ -368,11 +362,33 @@ export abstract class ApiClient {
 		return new ApiError(message, error.status, error.code, error.details);
 	}
 
-	/**
-	 * Delay helper for retries
-	 */
+	private waitForUpload(ms: number, signal?: AbortSignal): Promise<void> {
+		if (signal?.aborted) {
+			return Promise.reject(new RequestCancelledError());
+		}
+		return new Promise((resolve, reject) => {
+			const timerWindow = this.getTimerWindow();
+			const finish = (error?: Error): void => {
+				ApiClient.uploadWaiters.delete(wake);
+				timerWindow.clearTimeout(timer);
+				signal?.removeEventListener('abort', abort);
+				if (error) {
+					reject(error);
+				} else {
+					resolve();
+				}
+			};
+			const wake = (): void => finish();
+			const abort = (): void => finish(new RequestCancelledError());
+			const timer = timerWindow.setTimeout(() => finish(new ApiTimeoutError(this.config.timeout)), ms);
+			signal?.addEventListener('abort', abort, { once: true });
+			ApiClient.uploadWaiters.add(wake);
+		});
+	}
+
 	private requestWithBoundary(
 		requestParams: RequestUrlParam,
+		upload: boolean,
 		signal?: AbortSignal
 	): Promise<RequestUrlResponse> {
 		if (signal?.aborted) {
@@ -399,12 +415,25 @@ export abstract class ApiClient {
 			}, this.config.timeout);
 			signal?.addEventListener('abort', abortHandler, { once: true });
 
-			void requestUrl(requestParams).then(
-				response => finish(() => resolve(response)),
-				error => finish(() => reject(
-					error instanceof Error ? error : new Error('Unknown request error')
-				))
-			);
+			// Local cancellation and timeout cannot stop requestUrl. Only the
+			// transport settling frees capacity for another upload.
+			if (upload) {
+				ApiClient.activeUploads++;
+			}
+			const send = async (): Promise<void> => {
+				try {
+					const response = await requestUrl(requestParams);
+					finish(() => resolve(response));
+				} catch (error) {
+					finish(() => reject(error instanceof Error ? error : new Error('Unknown request error')));
+				} finally {
+					if (upload) {
+						ApiClient.activeUploads--;
+						ApiClient.uploadWaiters.forEach(wake => wake());
+					}
+				}
+			};
+			void send();
 		});
 	}
 

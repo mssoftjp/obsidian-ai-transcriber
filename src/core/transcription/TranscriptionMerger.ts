@@ -18,6 +18,12 @@ import {
 import type { TranscriptionResult, TranscriptionSegment } from './TranscriptionTypes';
 import type { ModelConfig } from '../../config/ModelProcessingConfig';
 
+interface BoundaryMatch {
+	trimmedText: string;
+	connector: string;
+	previousSuffix?: { length: number; replacement: string };
+}
+
 export interface MergeOptions {
 	/** Remove duplicate content from overlaps */
 	removeOverlaps: boolean;
@@ -37,7 +43,7 @@ export class TranscriptionMerger {
 	private modelConfig: ModelConfig;
 	private logger: Logger;
 
-	constructor(modelName: string) {
+	constructor(modelName: string, private readonly sourceTime?: (time: number, edge: 'start' | 'end') => number) {
 		this.logger = Logger.getLogger('TranscriptionMerger');
 
 		// Get model-specific merging config
@@ -90,6 +96,14 @@ export class TranscriptionMerger {
 		results: TranscriptionResult[],
 		options: Partial<MergeOptions> = {}
 	): string {
+		return this.mergeOverlapSections(results, options).join(options.separator ?? this.defaultOptions.separator);
+	}
+
+	/** Keep ambiguous repetitions separate so later paragraph cleaning cannot undo the decision. */
+	mergeOverlapSections(
+		results: TranscriptionResult[],
+		options: Partial<MergeOptions> = {}
+	): string[] {
 		const startTime = performance.now();
 		const opts = { ...this.defaultOptions, ...options };
 
@@ -103,7 +117,7 @@ export class TranscriptionMerger {
 		const failedResults = results.filter(r => !r.success);
 
 		if (validResults.length === 0) {
-			return this.formatFailures(failedResults);
+			return [this.formatFailures(failedResults)];
 		}
 
 		// Sort by start time
@@ -112,9 +126,12 @@ export class TranscriptionMerger {
 		// Merge with overlap detection
 		const firstResult = validResults[0];
 		if (!firstResult) {
-			return this.formatFailures(failedResults);
+			return [this.formatFailures(failedResults)];
 		}
-		let mergedText = firstResult.text;
+		const sections: string[] = [];
+		let parts = [firstResult.text];
+		const tailLimit = Math.max(500, this.mergingConfig.overlapDetection?.maxOverlapLength ?? 500) * 2;
+		let tail = firstResult.text.slice(-tailLimit);
 
 		for (let i = 1; i < validResults.length; i++) {
 			const previous = validResults[i - 1];
@@ -127,7 +144,7 @@ export class TranscriptionMerger {
 			OverlapAnalyzer.analyzeOverlapProblem(
 				previous.endTime,
 				current.startTime,
-				mergedText,
+				tail,
 				current.text,
 				this.modelConfig
 			);
@@ -137,41 +154,67 @@ export class TranscriptionMerger {
 			const overlapEnd = Math.min(previous.endTime, current.endTime);
 			const overlapDuration = Math.max(0, overlapEnd - overlapStart);
 
-			if (overlapDuration > 0 && opts.removeOverlaps) {
+			let addition = current.text;
+			let connector = opts.separator;
+			let ambiguous = false;
+			if (overlapDuration > 0 && opts.removeOverlaps && tail && current.text) {
 				// Find and remove overlap
 				const overlap = this.findOverlap(
-					mergedText,
+					tail,
 					current.text,
 					overlapDuration,
 					opts.minMatchLength
 				);
 
-				const connector = overlap.matchFound ? overlap.connector : opts.separator;
+				// Without segment times, all the words in a mostly non-overlapping
+				// upload could be a later repetition separated by long silence.
+				ambiguous = !overlap.trimmedText.trim() &&
+					current.endTime - current.startTime > 2 * overlapDuration;
+				if (overlap.matchFound && !ambiguous) {
+					const suffix = overlap.previousSuffix;
+					if (suffix) {
+						const last = parts.length - 1;
+						parts[last] = (parts[last] ?? '').slice(0, -suffix.length) + suffix.replacement;
+					}
+					connector = overlap.connector;
+					addition = overlap.trimmedText;
+				}
 				if (!overlap.matchFound) {
 					this.logger.warn('Overlap expected but no match found; keeping separator', {
 						overlapDuration,
-						previousTextLength: mergedText.length,
+						previousTextLength: tail.length,
 						currentTextLength: current.text.length,
 						minMatchLength: opts.minMatchLength
 					});
 				}
-				mergedText += connector + overlap.trimmedText;
-			} else {
-				// No overlap, simple concatenation
-				mergedText += opts.separator + current.text;
 			}
+			if (ambiguous) {
+				sections.push(parts.join('').trim(), addition.trim());
+				parts = [];
+			} else if (addition.trim()) {
+				parts.push(connector + addition);
+			}
+			// Only adjacent uploads share audio. A sparse chunk must not carry
+			// earlier speech (or an already matched span) into the next comparison.
+			tail = ambiguous ? '' : addition.slice(-tailLimit);
+		}
+		const lastSection = parts.join('').trim();
+		if (lastSection || !sections.length) {
+			sections.push(lastSection);
 		}
 
 		// Add failure information if requested
 		if (opts.includeFailures && failedResults.length > 0) {
-			mergedText += '\n\n---\n' + this.formatFailures(failedResults);
+			sections.push('---\n' + this.formatFailures(failedResults));
 		}
 
 		// Apply duplicate removal if enabled
 		// Note: For GPT-4o, this is disabled as overlap removal in findOverlap handles 150-500 char duplicates
 		if (this.mergingConfig.duplicateRemoval?.enabled) {
 			const minLength = this.mergingConfig.duplicateRemoval.minDuplicateLength || 150;
-			mergedText = this.detectAndRemoveAllDuplicates(mergedText, minLength);
+			for (const [index, section] of sections.entries()) {
+				sections[index] = this.detectAndRemoveAllDuplicates(section, minLength);
+			}
 		}
 
 		const elapsedTime = performance.now() - startTime;
@@ -179,10 +222,10 @@ export class TranscriptionMerger {
 			elapsedTime: `${elapsedTime.toFixed(2)}ms`,
 			validResults: validResults.length,
 			failedResults: failedResults.length,
-			finalTextLength: mergedText.length
+			finalTextLength: sections.reduce((length, section) => length + section.length, 0)
 		});
 
-		return mergedText.trim();
+		return sections;
 	}
 
 	/**
@@ -199,19 +242,7 @@ export class TranscriptionMerger {
 			return this.simpleMerge(results, opts.separator);
 		}
 
-		// Collect all segments
-		const allSegments: TranscriptionSegment[] = [];
-		for (const result of validResults) {
-			if (result.segments) {
-				allSegments.push(...result.segments);
-			}
-		}
-
-		// Sort by start time
-		allSegments.sort((a, b) => a.start - b.start);
-
-		// Remove overlapping segments
-		const mergedSegments = this.deduplicateSegments(allSegments);
+		const mergedSegments = this.mergeSegments(results);
 
 		// Join segment texts
 		let mergedText = mergedSegments.map(s => s.text).join(' ').trim();
@@ -236,7 +267,7 @@ export class TranscriptionMerger {
 		currentText: string,
 		overlapDuration: number,
 		minMatchLength: number
-	): { trimmedText: string; connector: string; matchFound: boolean } {
+	): BoundaryMatch & { matchFound: boolean } {
 		// Get overlap detection settings from config
 		const overlapConfig = this.mergingConfig.overlapDetection ?? {
 			minOverlapLength: 150,
@@ -251,7 +282,7 @@ export class TranscriptionMerger {
 		const SEARCH_RANGE = overlapConfig.searchRangeInNext;
 		const STEP_SIZE = overlapConfig.candidateStepSize;
 		const SIMILARITY_THRESHOLD = overlapConfig.similarityThreshold;
-		const residualMinOverlap = Math.max(20, minMatchLength);
+		// Reconcile a single overlap. A second copy may be intentional speech.
 
 			// Validate inputs
 			if (!previousText || !currentText) {
@@ -307,115 +338,45 @@ export class TranscriptionMerger {
 		const fuzzyBoundaryOverlap = this.findFuzzyBoundaryOverlap(
 			previousText,
 			currentText,
-			fuzzyBoundaryMin,
+			strictBoundaryMin,
 			fuzzyBoundaryMax,
-			fuzzyBoundaryThreshold
+			fuzzyBoundaryThreshold,
+			fuzzyBoundaryMin
 		);
+		if (fuzzyBoundaryOverlap === 'conflict') {
+			return { trimmedText: currentText, connector: '', matchFound: false };
+		}
 		if (fuzzyBoundaryOverlap) {
-			const cleanedText = this.trimResidualOverlapAtBoundary(
-				previousText,
-				fuzzyBoundaryOverlap.trimmedText,
-				residualMinOverlap,
-				MAX_OVERLAP,
-				SEARCH_RANGE
-			);
-			return {
-				trimmedText: cleanedText,
-				connector: fuzzyBoundaryOverlap.connector,
-				matchFound: true
+			return { ...fuzzyBoundaryOverlap, matchFound: true };
+		}
+
+		// A later verbatim repetition must not displace an earlier boundary
+		// that differs only in punctuation. Compare offsets in the original text.
+		const softMinOverlap = Math.max(20, minMatchLength);
+		let earliest: { trimmedText: string; connector: string; positionInCurrent: number } | null = null;
+		for (const minimum of new Set([MIN_OVERLAP, Math.min(MIN_OVERLAP, softMinOverlap)])) {
+			const limits = minimum === MIN_OVERLAP ? undefined : {
+				maxLeadingGapInCurrent: 250,
+				maxTrailingGapInPrevious: 200
 			};
-		}
-
-		// まずは「境界近傍の最長完全一致」を探す（軽いブレがあっても、どこかに長い一致が残ることが多い）
-		// - 末尾に追加文があり overlap が suffix に届かないケースに強い
-		// - candidateStepSize の粒度に依存しない
-		const exactOverlap = this.findExactOverlapFallback(
-			previousText,
-			currentText,
-			MIN_OVERLAP,
-			MAX_OVERLAP,
-			SEARCH_RANGE
-		);
-		if (exactOverlap) {
-			const cleanedText = this.trimResidualOverlapAtBoundary(
-				previousText,
-				exactOverlap.trimmedText,
-				residualMinOverlap,
-				MAX_OVERLAP,
-				SEARCH_RANGE
+			const exact = this.findExactOverlapFallback(
+				previousText, currentText, minimum, MAX_OVERLAP, SEARCH_RANGE, limits
 			);
-			return { trimmedText: cleanedText, connector: exactOverlap.connector, matchFound: true };
+			const normalized = exact?.positionInCurrent === 0 ? null : this.findNormalizedExactOverlapFallback(
+				previousText, currentText, minimum, MAX_OVERLAP, SEARCH_RANGE, limits
+			);
+			const match = normalized && (!exact || normalized.positionInCurrent < exact.positionInCurrent)
+				? normalized : exact;
+			if (match && (!earliest || match.positionInCurrent < earliest.positionInCurrent)) {
+				earliest = match;
+				if (earliest.positionInCurrent === 0) {
+					break;
+				}
+			}
 		}
-
-		// 正規化（空白/句読点除去）した上で「境界近傍の最長完全一致」を探す
-		// - 句読点や改行の差分で完全一致が途切れるケースに強い
-		const normalizedExactOverlap = this.findNormalizedExactOverlapFallback(
-			previousText,
-			currentText,
-			MIN_OVERLAP,
-			MAX_OVERLAP,
-			SEARCH_RANGE
-		);
-			if (normalizedExactOverlap) {
-				const cleanedText = this.trimResidualOverlapAtBoundary(
-					previousText,
-					normalizedExactOverlap.trimmedText,
-					residualMinOverlap,
-					MAX_OVERLAP,
-					SEARCH_RANGE
-				);
-				return { trimmedText: cleanedText, connector: normalizedExactOverlap.connector, matchFound: true };
-			}
-
-			// NOTE: Some models follow the prompt well and only repeat a short overlap at the boundary.
-			// If the configured MIN_OVERLAP is too high (or not loaded), fall back to a shorter threshold
-			// but keep boundary constraints strict to avoid false positives.
-			const softMinOverlap = Math.max(20, minMatchLength);
-			if (softMinOverlap < MIN_OVERLAP) {
-				const exactSoft = this.findExactOverlapFallback(
-					previousText,
-					currentText,
-					softMinOverlap,
-					MAX_OVERLAP,
-					SEARCH_RANGE,
-					{
-						maxLeadingGapInCurrent: 250,
-						maxTrailingGapInPrevious: 200
-					}
-				);
-				if (exactSoft) {
-					const cleanedText = this.trimResidualOverlapAtBoundary(
-						previousText,
-						exactSoft.trimmedText,
-						residualMinOverlap,
-						MAX_OVERLAP,
-						SEARCH_RANGE
-					);
-					return { trimmedText: cleanedText, connector: exactSoft.connector, matchFound: true };
-				}
-
-				const normalizedSoft = this.findNormalizedExactOverlapFallback(
-					previousText,
-					currentText,
-					softMinOverlap,
-					MAX_OVERLAP,
-					SEARCH_RANGE,
-					{
-						maxLeadingGapInCurrent: 250,
-						maxTrailingGapInPrevious: 200
-					}
-				);
-				if (normalizedSoft) {
-					const cleanedText = this.trimResidualOverlapAtBoundary(
-						previousText,
-						normalizedSoft.trimmedText,
-						residualMinOverlap,
-						MAX_OVERLAP,
-						SEARCH_RANGE
-					);
-					return { trimmedText: cleanedText, connector: normalizedSoft.connector, matchFound: true };
-				}
-			}
+		if (earliest) {
+			return { trimmedText: earliest.trimmedText, connector: earliest.connector, matchFound: true };
+		}
 
 			// 長い候補から短い候補へ順に試す（より多くの重複を除去するため）
 			for (let candidateLength = MAX_OVERLAP; candidateLength >= MIN_OVERLAP; candidateLength -= STEP_SIZE) {
@@ -424,7 +385,7 @@ export class TranscriptionMerger {
 			const candidateText = previousText.slice(candidateStart);
 
 			// 候補が短すぎる場合はスキップ
-			if (candidateText.length < MIN_OVERLAP) {
+			if (candidateText.length < MIN_OVERLAP || this.splitsValue(previousText, candidateStart)) {
 				continue;
 			}
 
@@ -461,17 +422,9 @@ export class TranscriptionMerger {
 				}
 
 				const matchEndInCurrent = boundaryMatch.position + boundaryMatch.length;
-				const rawAfterMatch = currentText.slice(matchEndInCurrent);
-				const rawTrimmedText = rawAfterMatch.trimStart();
+				const rawAfterMatch = this.removeMatchedSpan(currentText, boundaryMatch.position, matchEndInCurrent);
+				const trimmedText = rawAfterMatch.trimStart();
 				const connector = this.determineInlineConnector(previousText, rawAfterMatch);
-
-				const trimmedText = this.trimResidualOverlapAtBoundary(
-					previousText,
-					rawTrimmedText,
-					residualMinOverlap,
-					MAX_OVERLAP,
-					SEARCH_RANGE
-				);
 
 				OverlapDebugger.logFinalResult(trimmedText, connector);
 				return { trimmedText, connector, matchFound: true };
@@ -500,9 +453,18 @@ export class TranscriptionMerger {
 		// n-gramサイズを動的に決定（短いテキストには小さいn-gram）
 		const nGramSize = getOptimalNGramSize(candidateLength, 'overlap');
 
+		const anchor = candidateText.slice(0, 4);
+		const values = this.protectedValues(candidateText);
 		// スライディングウィンドウで検索
 		for (let pos = searchStart; pos <= searchEnd - candidateLength; pos++) {
+			if (!searchText.startsWith(anchor, pos) || this.splitsValue(searchText, pos) ||
+				this.splitsValue(searchText, pos + candidateLength)) {
+				continue;
+			}
 			const targetText = searchText.slice(pos, pos + candidateLength);
+			if (values !== this.protectedValues(targetText) || this.comparableSpeech(candidateText) !== this.comparableSpeech(targetText)) {
+				continue;
+			}
 
 			// 正規化してn-gram類似度を計算
 				const similarity = calculateNormalizedNGramSimilarity(
@@ -528,6 +490,26 @@ export class TranscriptionMerger {
 		}
 
 		return matches;
+	}
+
+	// A later match only proves the matched span overlaps. Earlier speech may be unique.
+	private removeMatchedSpan(text: string, start: number, end: number): string {
+		let prefix = text.slice(0, start);
+		const suffix = text.slice(end);
+		if (!/[\p{L}\p{N}\p{S}_-]/u.test(prefix)) {
+			return suffix;
+		}
+		// A shared sentence ending may belong to a new correction before the overlap.
+		if (!/[。！？.!?]\s*$/u.test(prefix)) {
+			const ending = text.slice(start, end).match(/^[^。！？.!?]*[。！？.!?]/u)?.[0];
+			if (ending && ending.length < 12 && end - start - ending.length >= 12) {
+				prefix += ending;
+			}
+		}
+		const left = prefix.trimEnd();
+		const right = suffix.trimStart();
+		const separator = /[A-Za-z0-9.,!?]$/.test(left) && /^[A-Za-z0-9]/.test(right) ? ' ' : '';
+		return ' ' + left + separator + right;
 	}
 
 		private determineInlineConnector(previousText: string, nextTextRaw: string): string {
@@ -602,89 +584,6 @@ export class TranscriptionMerger {
 			return text[index] ?? null;
 		}
 
-	private trimResidualOverlapAtBoundary(
-		previousText: string,
-		currentText: string,
-		minOverlapLength: number,
-		maxOverlapLength: number,
-		searchRangeInNext: number
-	): string {
-		// 1回のtrimで取り切れない「残りかす」の重複を、境界上でもう一度だけ落とす
-		// 例: current側で同じフレーズが2回繰り返された場合に、1回目の一致でtrimしても2回目が残ることがある
-		const originalLength = currentText.length;
-		let trimmed = currentText;
-		for (let pass = 0; pass < 2; pass++) {
-			const beforeLength = trimmed.length;
-			const exact = this.findExactOverlapFallback(
-				previousText,
-				trimmed,
-				minOverlapLength,
-				maxOverlapLength,
-				searchRangeInNext,
-				{ maxLeadingGapInCurrent: 0 }
-			);
-			if (exact && exact.trimmedText.length < trimmed.length) {
-				trimmed = exact.trimmedText;
-				this.logger.debug('Residual overlap trimmed (exact)', {
-					pass: pass + 1,
-					beforeLength,
-					afterLength: trimmed.length,
-					removedChars: beforeLength - trimmed.length
-				});
-				continue;
-			}
-
-			const normalized = this.findNormalizedExactOverlapFallback(
-				previousText,
-				trimmed,
-				minOverlapLength,
-				maxOverlapLength,
-				searchRangeInNext,
-				{ maxLeadingGapInCurrent: 0 }
-			);
-			if (normalized && normalized.trimmedText.length < trimmed.length) {
-				trimmed = normalized.trimmedText;
-				this.logger.debug('Residual overlap trimmed (normalizedExact)', {
-					pass: pass + 1,
-					beforeLength,
-					afterLength: trimmed.length,
-					removedChars: beforeLength - trimmed.length
-				});
-				continue;
-			}
-
-			const fuzzy = this.findFuzzyBoundaryOverlap(
-				previousText,
-				trimmed,
-				Math.max(40, minOverlapLength),
-				maxOverlapLength,
-				0.9
-			);
-			if (fuzzy && fuzzy.trimmedText.length < trimmed.length) {
-				trimmed = fuzzy.trimmedText;
-				this.logger.debug('Residual overlap trimmed (fuzzy)', {
-					pass: pass + 1,
-					beforeLength,
-					afterLength: trimmed.length,
-					removedChars: beforeLength - trimmed.length
-				});
-				continue;
-			}
-
-			break;
-		}
-
-		if (trimmed.length < originalLength) {
-			this.logger.debug('Residual overlap trimming complete', {
-				originalLength,
-				finalLength: trimmed.length,
-				totalRemovedChars: originalLength - trimmed.length
-			});
-		}
-
-		return trimmed;
-	}
-
 		private findExactOverlapFallback(
 			previousText: string,
 			currentText: string,
@@ -695,7 +594,7 @@ export class TranscriptionMerger {
 				maxLeadingGapInCurrent?: number;
 				maxTrailingGapInPrevious?: number;
 			}
-		): { trimmedText: string; connector: string } | null {
+		): { trimmedText: string; connector: string; positionInCurrent: number } | null {
 		// If the fuzzy suffix-based match fails, try an exact longest-common-substring match
 		// within the previous tail and current head windows. This helps when the overlap exists
 		// but does not reach the very end of the previous chunk due to transcription drift.
@@ -737,7 +636,11 @@ export class TranscriptionMerger {
 			});
 
 		const matchEndInCurrent = positionInCurrent + match.length;
-		const rawAfterMatch = currentText.slice(matchEndInCurrent);
+		if (this.splitsValue(previousText, positionInPrevious) || this.splitsValue(currentText, positionInCurrent) ||
+			this.splitsValue(previousText, matchEndInPrevious) || this.splitsValue(currentText, matchEndInCurrent)) {
+			return null;
+		}
+		const rawAfterMatch = this.removeMatchedSpan(currentText, positionInCurrent, matchEndInCurrent);
 		const trimmedText = rawAfterMatch.trimStart();
 		const connector = this.determineInlineConnector(previousText, rawAfterMatch);
 		this.logger.debug('Exact overlap match used', {
@@ -750,7 +653,7 @@ export class TranscriptionMerger {
 			trimAdvance: 0
 		});
 		OverlapDebugger.logFinalResult(trimmedText, connector);
-		return { trimmedText, connector };
+		return { trimmedText, connector, positionInCurrent };
 	}
 
 		private findNormalizedExactOverlapFallback(
@@ -763,7 +666,7 @@ export class TranscriptionMerger {
 				maxLeadingGapInCurrent?: number;
 				maxTrailingGapInPrevious?: number;
 			}
-		): { trimmedText: string; connector: string } | null {
+		): { trimmedText: string; connector: string; positionInCurrent: number } | null {
 			const minExactLength = Math.max(12, minOverlapLength);
 			const tailWindow = Math.min(previousText.length, Math.max(500, maxOverlapLength));
 			const headWindow = Math.min(currentText.length, Math.max(500, searchRangeInNext));
@@ -826,12 +729,22 @@ export class TranscriptionMerger {
 				matchPositionInCurrent: positionInCurrent
 			});
 
+		if (this.splitsValue(previousText, positionInPrevious) || this.splitsValue(currentText, positionInCurrent) ||
+			this.splitsValue(previousText, matchEndInPrevious) || this.splitsValue(currentText, originalMatchEndInCurrent + 1)) {
+			return null;
+		}
+		const left = previousText.slice(positionInPrevious, matchEndInPrevious);
+		const right = currentText.slice(positionInCurrent, originalMatchEndInCurrent + 1);
+		if (this.comparableSpeech(left) !== this.comparableSpeech(right) ||
+			this.protectedValues(left) !== this.protectedValues(right)) {
+			return null;
+		}
 		const rawMatchEndInCurrentExclusive = this.advancePastSkippableChars(
 			currentText,
 			originalMatchEndInCurrent + 1,
 			normalization
 		);
-		const rawAfterMatch = currentText.slice(rawMatchEndInCurrentExclusive);
+		const rawAfterMatch = this.removeMatchedSpan(currentText, positionInCurrent, rawMatchEndInCurrentExclusive);
 		const trimmedText = rawAfterMatch.trimStart();
 		const connector = this.determineInlineConnector(previousText, rawAfterMatch);
 
@@ -845,7 +758,129 @@ export class TranscriptionMerger {
 			trimAdvance: rawMatchEndInCurrentExclusive - (originalMatchEndInCurrent + 1)
 		});
 		OverlapDebugger.logFinalResult(trimmedText, connector);
-		return { trimmedText, connector };
+		return { trimmedText, connector, positionInCurrent };
+	}
+
+	private isNumericSeparator(text: string, index: number): boolean {
+		return /[.,:/，．：／]/.test(text[index] ?? '') &&
+			/\p{N}/u.test(text[index - 1] ?? '') && /\p{N}/u.test(text[index + 1] ?? '');
+	}
+
+	// A matching suffix of an identifier or signed amount is not a standalone overlap.
+	private splitsValue(text: string, index: number): boolean {
+		const adjacent = text.slice(Math.max(0, index - 1), index + 1).normalize('NFKC');
+		return this.isNumericSeparator(text, index) || this.isNumericSeparator(text, index - 1) ||
+			/^[A-Za-z0-9_+−-]{2}$/.test(adjacent) || /^[〇零一二三四五六七八九十百千万億兆]{2}$/.test(adjacent);
+	}
+
+	// Compare only standalone yen amounts. Reject positional kanji strings,
+	// leading zeros, malformed units and fragments of identifiers or decimals.
+	private normalizeYen(text: string): string {
+		return text.replace(/[0-9〇零一二三四五六七八九十百千万億兆][0-9,〇零一二三四五六七八九十百千万億兆]*円/gu, (raw: string, offset: number) => {
+			if (/[A-Za-z0-9_+−.,:/-]/u.test(text[offset - 1] ?? '')) {
+				return raw;
+			}
+			if (/^[1-9]\d{0,2}(?:,\d{3})+円$/u.test(raw)) {
+				return raw.replace(/,/gu, '');
+			}
+			const digits = raw.slice(0, -1);
+			const arabicDigits = (part: string) => part.replace(/[一二三四五六七八九]/gu,
+				char => String('〇一二三四五六七八九'.indexOf(char)));
+			if (/^[1-9]\d*円$/u.test(raw)) {
+				return raw;
+			}
+			const groups = digits.split('万');
+			if (groups.length > 2 || !groups[0]) {
+				return raw;
+			}
+			let value = 0;
+			for (const group of groups) {
+				if (/^[1-9]\d{0,3}$/u.test(group)) {
+					value = value * 10000 + Number(group);
+					continue;
+				}
+				const match = /^(?:([1-9]?)千)?(?:([1-9]?)百)?(?:([1-9]?)十)?([1-9]?)$/u.exec(arabicDigits(group));
+				if (!match) {
+					return raw;
+				}
+				const [, thousands, hundreds, tens, ones] = match;
+				const coefficient = (digit?: string) => digit === undefined ? 0 : Number(digit || 1);
+				value = value * 10000 + coefficient(thousands) * 1000 +
+					coefficient(hundreds) * 100 + coefficient(tens) * 10 + Number(ones);
+			}
+			return String(value) + '円';
+		});
+	}
+
+	// Similarity alone cannot distinguish a correction from recognition drift.
+	private protectedValues(text: string): string {
+		return (this.normalizeYen(text.normalize('NFKC')).match(/[A-Za-z0-9_+−-]+(?:[.,:/][0-9]+)*|[〇零一二三四五六七八九十百千万億兆]+|円|ない|なく|なかった|ません|訂正|取り消し|\p{S}/gu) ?? []).join(' ');
+	}
+
+	private comparableSpeech(text: string): string {
+		return this.normalizeYen(text.normalize('NFKC')).replace(/[\s。、！？!?]/gu, '');
+	}
+
+	private hasChangedRepetition(left: string, right: string): boolean {
+		const counts = (text: string) => {
+			const result = new Map<string, number>();
+			for (const sentence of text.match(/[^。！？]+[。！？]+/gu) ?? []) {
+				const key = sentence.trim();
+				result.set(key, (result.get(key) ?? 0) + 1);
+			}
+			return result;
+		};
+		const prior = counts(left);
+		const incoming = counts(right);
+		for (const key of new Set([...prior.keys(), ...incoming.keys()])) {
+			const a = prior.get(key) ?? 0;
+			const b = incoming.get(key) ?? 0;
+			if (a !== b && Math.max(a, b) > 1) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Insert disputed readings immediately before the next shared sentence.
+	// Leave the unmatched tail on each side intact, including cut-off speech.
+	private reconcileConflict(previous: string, current: string, start: number, end: number): BoundaryMatch | 'conflict' {
+		if (start && !/[。！？]\s*$/u.test(previous.slice(0, start))) {
+			return 'conflict';
+		}
+		const left = previous.slice(start);
+		const right = current.slice(0, end);
+		const sentences = (text: string) => Array.from(text.matchAll(/[^。！？]+[。！？]+/gu));
+		const prior = sentences(left);
+		const incoming = new Map(sentences(right).map(match => [match[0], match.index]));
+		let replacement = '';
+		let copied = 0;
+		let consumed = 0;
+		let sharedLength = 0;
+		for (const [index, match] of prior.entries()) {
+			const sentence = match[0];
+			const position = incoming.get(sentence);
+			if (position === undefined || position < consumed || (!index && position !== 0) ||
+				left.indexOf(sentence) !== left.lastIndexOf(sentence) ||
+				right.indexOf(sentence) !== right.lastIndexOf(sentence)) {
+				if (!index) {
+					return 'conflict';
+				}
+				continue;
+			}
+			replacement += left.slice(copied, match.index) + right.slice(consumed, position) + sentence;
+			copied = match.index + sentence.length;
+			consumed = position + sentence.length;
+			sharedLength += sentence.trim().length;
+		}
+		if (sharedLength < 12) {
+			return 'conflict';
+		}
+		return {
+			previousSuffix: { length: left.length, replacement: replacement + left.slice(copied) },
+			trimmedText: current.slice(consumed),
+			connector: ''
+		};
 	}
 
 	private findFuzzyBoundaryOverlap(
@@ -853,8 +888,9 @@ export class TranscriptionMerger {
 		currentText: string,
 		minOverlapLength: number,
 		maxOverlapLength: number,
-		similarityThreshold: number
-	): { trimmedText: string; connector: string } | null {
+		similarityThreshold: number,
+		minimumForFullTrim: number
+	): BoundaryMatch | 'conflict' | null {
 		const normalization = {
 			removeSpaces: true,
 			removePunctuation: true,
@@ -862,7 +898,7 @@ export class TranscriptionMerger {
 			toLowerCase: true
 		} as const;
 		const previousNormalized = this.normalizeTextWithIndexMap(previousText, normalization);
-		const currentNormalized = this.normalizeTextWithIndexMap(currentText, normalization);
+		const currentNormalized = this.normalizeTextWithIndexMap(currentText.slice(0, 2 * maxOverlapLength + 64), normalization);
 		const previousTailLength = Math.min(
 			maxOverlapLength,
 			previousNormalized.normalized.length
@@ -877,20 +913,21 @@ export class TranscriptionMerger {
 
 		const previousTail = previousNormalized.normalized.slice(-previousTailLength);
 		const currentHead = currentNormalized.normalized.slice(0, currentHeadLength);
-		const candidateLengths = this.collectFuzzySuffixCandidateLengths(
-			previousTail,
-			currentHead,
-			minOverlapLength,
-			previousTailLength
-		);
-
+		// Only align suffixes anchored at the first spoken characters. A shifted
+		// match must use span removal so speech before it survives.
+		const anchor = currentHead.slice(0, 4);
 		let best: {
 			previousLength: number;
 			currentPrefixLength: number;
 			similarity: number;
 		} | null = null;
 
-		for (const previousLength of candidateLengths) {
+		for (
+			let start = previousTail.indexOf(anchor);
+			start >= 0 && start <= previousTail.length - minOverlapLength;
+			start = previousTail.indexOf(anchor, start + 1)
+		) {
+			const previousLength = previousTail.length - start;
 			const previousSuffix = previousTail.slice(-previousLength);
 			const minPrefixLength = Math.max(
 				minOverlapLength,
@@ -937,11 +974,26 @@ export class TranscriptionMerger {
 		if (originalMatchEnd === undefined) {
 			return null;
 		}
+		const originalStart = previousNormalized.indexMap[previousNormalized.normalized.length - best.previousLength];
+		if (originalStart === undefined || this.splitsValue(previousText, originalStart) ||
+			this.splitsValue(currentText, originalMatchEnd + 1)) {
+			return 'conflict';
+		}
 		const rawMatchEndExclusive = this.advancePastSkippableChars(
 			currentText,
 			originalMatchEnd + 1,
 			normalization
 		);
+		const previousSpan = previousText.slice(originalStart);
+		const currentSpan = currentText.slice(0, rawMatchEndExclusive);
+		if (this.comparableSpeech(previousSpan) !== this.comparableSpeech(currentSpan) ||
+			this.protectedValues(previousSpan) !== this.protectedValues(currentSpan) ||
+			this.hasChangedRepetition(previousSpan, currentSpan)) {
+			return this.reconcileConflict(previousText, currentText, originalStart, rawMatchEndExclusive);
+		}
+		if (Math.min(best.previousLength, best.currentPrefixLength) < minimumForFullTrim) {
+			return null;
+		}
 		const rawAfterMatch = currentText.slice(rawMatchEndExclusive);
 		this.logger.debug('Fuzzy boundary overlap match used', {
 			previousLength: best.previousLength,
@@ -953,57 +1005,6 @@ export class TranscriptionMerger {
 			trimmedText: rawAfterMatch.trimStart(),
 			connector: this.determineInlineConnector(previousText, rawAfterMatch)
 		};
-	}
-
-	private collectFuzzySuffixCandidateLengths(
-		previousTail: string,
-		currentHead: string,
-		minOverlapLength: number,
-		maxOverlapLength: number
-	): number[] {
-		const candidates = new Set<number>();
-		const anchorLength = Math.min(8, minOverlapLength);
-		const currentAnchorLimit = Math.min(
-			64,
-			Math.max(0, currentHead.length - anchorLength + 1)
-		);
-		const currentAnchors = new Map<string, number[]>();
-
-		for (let position = 0; position < currentAnchorLimit; position++) {
-			const anchor = currentHead.slice(position, position + anchorLength);
-			const positions = currentAnchors.get(anchor) ?? [];
-			positions.push(position);
-			currentAnchors.set(anchor, positions);
-		}
-
-		for (let position = 0; position <= previousTail.length - anchorLength; position++) {
-			const anchor = previousTail.slice(position, position + anchorLength);
-			const currentPositions = currentAnchors.get(anchor);
-			if (!currentPositions) {
-				continue;
-			}
-			for (const currentPosition of currentPositions) {
-				const estimatedStart = position - currentPosition;
-				if (estimatedStart < 0) {
-					continue;
-				}
-				const estimatedLength = previousTail.length - estimatedStart;
-				for (let adjustment = -12; adjustment <= 12; adjustment += 4) {
-					const candidate = estimatedLength + adjustment;
-					if (candidate >= minOverlapLength && candidate <= maxOverlapLength) {
-						candidates.add(candidate);
-					}
-				}
-			}
-		}
-
-		const coarseStep = 16;
-		for (let length = minOverlapLength; length <= maxOverlapLength; length += coarseStep) {
-			candidates.add(length);
-		}
-		candidates.add(maxOverlapLength);
-
-		return [...candidates].sort((left, right) => right - left);
 	}
 
 	private findBestPrefixEditAlignment(
@@ -1061,7 +1062,7 @@ export class TranscriptionMerger {
 			}
 		): { normalized: string; indexMap: number[] } {
 			const indexMap: number[] = [];
-			const punctuationRegex = /[。、！？「」『』（）｛｝［］【】〈〉《》・…ー，．：；‐‑‒–—―−.,!?"'’‘“”(){}[\]<>:;_-]/;
+			const punctuationRegex = /[。、！？「」『』（）｛｝［］【】〈〉《》・…ー，．：；‐‑‒–—―.,!?"'’‘“”(){}[\]<>:;]/;
 			const whitespaceRegex = /[\s\u3000]/;
 			const formatCharRegex = /\p{Cf}/u;
 
@@ -1087,7 +1088,8 @@ export class TranscriptionMerger {
 						char = char.toLowerCase();
 					}
 
-					if (options.removePunctuation && punctuationRegex.test(char)) {
+					if (options.removePunctuation && punctuationRegex.test(char) &&
+						!this.isNumericSeparator(text, i)) {
 						continue;
 					}
 
@@ -1118,7 +1120,7 @@ export class TranscriptionMerger {
 				removePunctuation: boolean;
 			}
 		): number {
-			const punctuationRegex = /[。、！？「」『』（）｛｝［］【】〈〉《》・…ー，．：；‐‑‒–—―−.,!?"'’‘“”(){}[\]<>:;_-]/;
+			const punctuationRegex = /[。、！？「」『』（）｛｝［］【】〈〉《》・…ー，．：；‐‑‒–—―.,!?"'’‘“”(){}[\]<>:;]/;
 			const whitespaceRegex = /[\s\u3000]/;
 			const formatCharRegex = /\p{Cf}/u;
 
@@ -1140,7 +1142,7 @@ export class TranscriptionMerger {
 					continue;
 				}
 
-			if (options.removePunctuation && punctuationRegex.test(char)) {
+			if (options.removePunctuation && punctuationRegex.test(char) && !this.isNumericSeparator(text, index)) {
 				index++;
 				continue;
 			}
@@ -1161,6 +1163,15 @@ export class TranscriptionMerger {
 		}
 	): { length: number; positionInText1: number; positionInText2: number } | null {
 		if (text1.length === 0 || text2.length === 0) {
+			return null;
+		}
+
+		if (constraints.maxStartInText2 === 0 && constraints.minEndInText1 === text1.length) {
+			for (let length = Math.min(text1.length, text2.length); length >= constraints.minLength; length--) {
+				if (text1.endsWith(text2.slice(0, length))) {
+					return { length, positionInText1: text1.length - length, positionInText2: 0 };
+				}
+			}
 			return null;
 		}
 
@@ -1219,63 +1230,66 @@ export class TranscriptionMerger {
 		};
 	}
 
-	/**
-	 * Remove duplicate segments based on timestamp overlap
-	 */
-	private deduplicateSegments(segments: TranscriptionSegment[]): TranscriptionSegment[] {
-		if (segments.length === 0) {
-			return [];
-		}
+	/** Reconcile only speech actually returned by adjacent overlapping uploads. */
+	mergeSegments(results: TranscriptionResult[]): TranscriptionSegment[] {
+		const merged: TranscriptionSegment[] = [];
+		let previous: TranscriptionSegment[] = [];
+		let previousEnd = 0;
+		const threshold = this.mergingConfig.overlapThreshold ?? 0.5;
+		const edgeTolerance = 0.5;
+		const key = (text: string) => text.normalize('NFKC').trim().replace(/[。！？.!?]+$/u, '');
 
-		const firstSegment = segments[0];
-		if (!firstSegment) {
-			return [];
-		}
-		const merged: TranscriptionSegment[] = [firstSegment];
-		// Get duplicate window from config or model-specific config
-		const duplicateWindowSeconds = this.mergingConfig.duplicateWindowSeconds ?? 30;
-		const overlapThreshold = this.mergingConfig.overlapThreshold ?? 0.5;
-
-		for (let i = 1; i < segments.length; i++) {
-			const current = segments[i];
-			const previous = merged[merged.length - 1];
-			if (!current || !previous) {
+		for (const result of [...results].sort((a, b) => a.startTime - b.startTime)) {
+			const cut = previousEnd;
+			const candidates = cut > result.startTime
+				? previous.filter(segment => segment.end > result.startTime)
+				: [];
+			previous = [];
+			previousEnd = result.endTime;
+			if (!result.success) {
 				continue;
 			}
-
-			const currText = current.text.trim();
-			const prevText = previous.text.trim();
-
-			// Skip consecutive duplicate text within a short time window
-			if (
-				currText === prevText &&
-				current.start - previous.start <= duplicateWindowSeconds
-			) {
-				continue;
-			}
-
-			// Check for overlap
-			if (current.start < previous.end) {
-				// Overlapping segments - merge or skip
-				if (current.end > previous.end) {
-					// Partial overlap - extract non-overlapping part
-					const overlapRatio = (previous.end - current.start) / (current.end - current.start);
-					if (overlapRatio < overlapThreshold) {
-						// Less than threshold overlap, keep both
-						merged.push(current);
-					} else {
-						// Significant overlap, extend previous segment
-						previous.end = current.end;
-						previous.text += ' ' + current.text;
+			for (const segment of result.segments ?? []) {
+				const text = key(segment.text);
+				const match = candidates.findIndex(other => {
+					const overlap = Math.min(segment.end, other.end) - Math.max(segment.start, other.start);
+					const shorter = Math.min(segment.end - segment.start, other.end - other.start);
+					if (!text || overlap <= 0 || overlap < shorter * threshold) {
+						return false;
 					}
+					const prior = key(other.text);
+					const startsAlign = Math.abs(segment.start - other.start) <= edgeTolerance;
+					if (text === prior) {
+						return startsAlign && Math.abs(segment.end - other.end) <= edgeTolerance;
+					}
+					// A chunk can end mid-sentence. Prefer a complete continuation
+					// only when it starts at the same time and extends the cut.
+					return startsAlign && Math.abs(other.end - cut) <= edgeTolerance &&
+						segment.end > cut && segment.end > other.end && prior.length >= 4 &&
+						text.startsWith(prior) && prior === other.text.trim().normalize('NFKC') &&
+						(!this.splitsValue(text, prior.length) || /^[万億兆]/u.test(text.slice(prior.length)));
+				});
+				const duplicate = candidates[match];
+				if (duplicate) {
+					candidates.splice(match, 1);
+					if (segment.end > duplicate.end) {
+						Object.assign(duplicate, segment, { start: Math.min(duplicate.start, segment.start) });
+					}
+				} else {
+					const copy = { ...segment };
+					merged.push(copy);
+					previous.push(copy);
 				}
-				// Else: current is completely contained, skip it
-			} else {
-				// No overlap
-				merged.push(current);
 			}
 		}
-
+		merged.sort((a, b) => a.start - b.start);
+		const sourceTime = this.sourceTime;
+		if (sourceTime) {
+			for (const segment of merged) {
+				segment.start = sourceTime(segment.start, 'start');
+				segment.end = Math.max(segment.start, sourceTime(segment.end, 'end'));
+			}
+		}
 		return merged;
 	}
 
@@ -1292,7 +1306,7 @@ export class TranscriptionMerger {
 			: `**処理に失敗した${failures.length}個のチャンク:**`;
 
 		const details = failures.map(f =>
-			`- チャンク ${f.id} (${this.formatTime(f.startTime)} - ${this.formatTime(f.endTime)}): ${f.error ?? 'Unknown error'}`
+			`- チャンク ${f.id + 1} (${this.formatTime(this.sourceTime?.(f.startTime, 'start') ?? f.startTime)} - ${this.formatTime(this.sourceTime?.(f.endTime, 'end') ?? f.endTime)}): ${f.error ?? 'Unknown error'}`
 		).join('\n');
 
 		return `${header}\n${details}`;
@@ -1507,19 +1521,7 @@ export class TranscriptionMerger {
 			return this.simpleMerge(results, opts.separator);
 		}
 
-		// Collect all segments
-		const allSegments: TranscriptionSegment[] = [];
-		for (const result of validResults) {
-			if (result.segments) {
-				allSegments.push(...result.segments);
-			}
-		}
-
-		// Sort by start time
-		allSegments.sort((a, b) => a.start - b.start);
-
-		// Remove overlapping segments
-		const mergedSegments = this.deduplicateSegments(allSegments);
+		const mergedSegments = this.mergeSegments(results);
 
 		// Format segments with timestamps
 		const formattedSegments = mergedSegments.map(segment => {

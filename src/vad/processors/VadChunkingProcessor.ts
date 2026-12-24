@@ -3,6 +3,7 @@ import { AUDIO_CONSTANTS } from '../../config/constants';
 import { getModelConfig } from '../../config/ModelProcessingConfig';
 import { encodePcmForTranscription } from '../../core/audio/TranscriptionAudioEncoder';
 import { isAbortError, throwIfAborted, yieldToEventLoop } from '../../core/utils/CooperativeTask';
+import { analyzeSpeechLevels } from '../SpeechLevels';
 
 import { WebRTCVADProcessor } from './WebrtcVadProcessor';
 
@@ -87,7 +88,8 @@ export class VADChunkingProcessor extends WebRTCVADProcessor {
 			}
 
 			// 2. Convert to Int16 for VAD
-			const int16Data = await this.convertFloat32ToInt16(processData, signal);
+			const { gain } = await analyzeSpeechLevels(processData, this.frameSize, signal);
+			const int16Data = await this.convertFloat32ToInt16(processData, signal, gain);
 
 			// 3. Use VAD decisions to create transcription chunks
 			const chunks = await this.createChunksFromVadFrames(
@@ -130,7 +132,8 @@ export class VADChunkingProcessor extends WebRTCVADProcessor {
 		let currentChunk: ChunkInfo | null = null;
 
 		// Frame processing variables
-		const totalFrames = Math.floor(int16Data.length / this.frameSize);
+		const totalFrames = Math.ceil(int16Data.length / this.frameSize);
+		const audioDuration = originalAudio.length / originalSampleRate;
 		const frameDuration = this.frameSize / vadSampleRate; // 30ms per frame
 
 		// Chunk management variables
@@ -144,23 +147,10 @@ export class VADChunkingProcessor extends WebRTCVADProcessor {
 			const offset = frameIndex * this.frameSize;
 			const frameTime = offset / vadSampleRate;
 
-			// Copy frame data to WASM memory
-			const frame = int16Data.subarray(offset, offset + this.frameSize);
-			fvadModule.HEAP16.set(frame, bufferPtr >> 1);
+			const isSpeech = this.isSpeechFrame(fvadModule, vadInstance, bufferPtr, int16Data, frameIndex);
+			const isLastFrame = frameIndex === totalFrames - 1;
 
-			// VAD processing
-			const isSpeech = fvadModule._fvad_process(
-				vadInstance,
-				bufferPtr,
-				this.frameSize
-			);
-
-			if (isSpeech < 0) {
-				this.logger.warn('Frame processing error', { frameIndex });
-				continue;
-			}
-
-			if (isSpeech === 1) {
+			if (isSpeech) {
 				consecutiveSilenceTime = 0;
 			} else {
 				consecutiveSilenceTime += frameDuration;
@@ -170,15 +160,16 @@ export class VADChunkingProcessor extends WebRTCVADProcessor {
 			// Start new chunk (if needed)
 			currentChunk ??= this.createNewChunk(frameTime, frameIndex, lastChunkEndTime);
 
-			currentChunk.endTime = frameTime + frameDuration;
+			// The last chunk always reaches the exact end of the recording.
+			currentChunk.endTime = isLastFrame ? audioDuration : frameTime + frameDuration;
 
 			// Check if we should finalize the chunk
 			const chunkDuration = currentChunk.endTime - currentChunk.startTime;
 			const shouldSplit = this.shouldSplitChunk(
 				chunkDuration,
 				consecutiveSilenceTime,
-				isSpeech === 1,
-				frameIndex === totalFrames - 1
+				isSpeech,
+				isLastFrame
 			);
 
 			if (shouldSplit) {
@@ -287,10 +278,10 @@ export class VADChunkingProcessor extends WebRTCVADProcessor {
 	): Promise<AudioChunk | null> {
 		throwIfAborted(signal);
 		// Calculate actual samples from original audio
-		const startSample = Math.floor(chunkInfo.startTime * sampleRate);
+		const startSample = Math.round(chunkInfo.startTime * sampleRate);
 		const endSample = Math.min(
 			originalAudio.length,
-			Math.floor(chunkInfo.endTime * sampleRate)
+			Math.round(chunkInfo.endTime * sampleRate)
 		);
 
 		// Extract chunk audio

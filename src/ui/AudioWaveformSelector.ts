@@ -1,3 +1,10 @@
+const HANDLE_WIDTH = 12;
+const HANDLE_HEIGHT = 30;
+const HANDLE_HIT_RADIUS = 15;
+const EDGE_SNAP_WIDTH = 4;
+const LABEL_PADDING = 2;
+const LABEL_GAP = 8;
+
 /**
  * Lightweight audio waveform visualizer with range selection
  * Using Web Audio API and Canvas for minimal dependencies
@@ -10,8 +17,10 @@ export class AudioWaveformSelector {
 	private animationFrameId: number | null = null;
 	private startTime = 0;
 	private endTime = 0;
+	private selectionActive = false;
 	private isDragging = false;
 	private dragType: 'start' | 'end' | 'range' | null = null;
+	private dragOrigin = { x: 0, start: 0, end: 0 };
 	private onRangeChange?: (start: number, end: number) => void;
 
 	constructor(container: HTMLElement, width = 600, height = 100) {
@@ -31,10 +40,16 @@ export class AudioWaveformSelector {
 	/**
 	 * Load audio buffer and draw waveform
 	 */
-	loadAudio(audioBuffer: AudioBuffer): void {
-		this.duration = audioBuffer.duration;
-		this.endTime = audioBuffer.duration;
-		this.precomputeWaveform(audioBuffer);
+	loadAudio(audioBuffer: AudioBuffer, mediaDuration = audioBuffer.duration): void {
+		this.loadSamples(audioBuffer.getChannelData(0), mediaDuration);
+	}
+
+	loadSamples(data: Float32Array, mediaDuration: number): void {
+		// Resampling the preview can change its duration slightly.
+		this.duration = mediaDuration;
+		this.startTime = 0;
+		this.endTime = mediaDuration;
+		this.precomputeWaveform(data);
 		this.requestDraw();
 	}
 
@@ -53,7 +68,7 @@ export class AudioWaveformSelector {
 	}
 
 	/**
-	 * Set time range programmatically
+	 * Reflect field edits without notifying the drag handler or rounding the other endpoint
 	 */
 	setTimeRange(start: number, end: number) {
 		if (!this.duration) {
@@ -63,15 +78,19 @@ export class AudioWaveformSelector {
 		this.startTime = Math.max(0, Math.min(start, this.duration));
 		this.endTime = Math.max(this.startTime, Math.min(end, this.duration));
 		this.requestDraw();
-
-		if (this.onRangeChange) {
-			this.onRangeChange(this.startTime, this.endTime);
-		}
 	}
 
 	/**
-         * Draw waveform and selection
-         */
+	 * Show whether the range applies. An inactive waveform stays draggable.
+	 */
+	setSelectionActive(active: boolean) {
+		this.selectionActive = active;
+		this.requestDraw();
+	}
+
+	/**
+	 * Draw waveform and selection
+	 */
 	private drawInternal() {
 		if (!this.duration) {
 			return;
@@ -96,7 +115,9 @@ export class AudioWaveformSelector {
 		this.drawWaveform();
 
 		// Draw selection overlay
-		this.drawSelection();
+		if (this.selectionActive) {
+			this.drawSelection();
+		}
 
 		// Draw handles
 		this.drawHandles();
@@ -147,13 +168,12 @@ export class AudioWaveformSelector {
 		ctx.globalAlpha = 1.0;
 	}
 
-	private precomputeWaveform(audioBuffer: AudioBuffer) {
+	private precomputeWaveform(data: Float32Array) {
 		if (!this.duration) {
 			return;
 		}
 
 		const { width } = this.canvas;
-		const data = audioBuffer.getChannelData(0);
 		const step = Math.ceil(data.length / width);
 
 		this.waveformData = new Array<{ min: number; max: number }>(width);
@@ -221,32 +241,59 @@ export class AudioWaveformSelector {
 
 		const { width, height } = this.canvas;
 		const ctx = this.ctx;
-		const duration = this.duration;
+		const { startX, endX } = this.getHandlePositions();
 
-		const startX = (this.startTime / duration) * width;
-		const endX = (this.endTime / duration) * width;
-		const handleWidth = 12; // Wider for easier grabbing
-		const handleHeight = 30; // Taller for easier grabbing
+		// Muted handles show that the waveform can be dragged before a range applies.
+		ctx.fillStyle = this.selectionActive
+			? this.getCssVariable('--interactive-accent', '#7c3aed')
+			: this.getCssVariable('--text-faint', '#999');
+		ctx.globalAlpha = this.selectionActive ? 1.0 : 0.5;
+		for (const x of [startX, endX]) {
+			const left = Math.max(0, Math.min(x - HANDLE_WIDTH / 2, width - HANDLE_WIDTH));
+			ctx.fillRect(left, height / 2 - HANDLE_HEIGHT / 2, HANDLE_WIDTH, HANDLE_HEIGHT);
+		}
+		ctx.globalAlpha = 1.0;
 
-		// Start handle
-		ctx.fillStyle = this.getCssVariable('--interactive-accent', '#7c3aed');
-		ctx.fillRect(startX - handleWidth/2, height/2 - handleHeight/2, handleWidth, handleHeight);
+		if (this.selectionActive) {
+			this.drawTimeLabels(startX, endX);
+		}
+	}
 
-		// End handle
-		ctx.fillRect(endX - handleWidth/2, height/2 - handleHeight/2, handleWidth, handleHeight);
-
-		// Time labels
+	/**
+	 * Draw both time labels inside the canvas without overlapping each other
+	 */
+	private drawTimeLabels(startX: number, endX: number) {
+		const { width, height } = this.canvas;
+		const ctx = this.ctx;
 		ctx.fillStyle = this.getCssVariable('--text-normal', '#333');
 		ctx.font = '12px sans-serif';
-		ctx.textAlign = 'center';
+		ctx.textAlign = 'left';
 
-		// Start time
 		const startText = this.formatTime(this.startTime);
-		ctx.fillText(startText, startX, height - 5);
-
-		// End time
 		const endText = this.formatTime(this.endTime);
-		ctx.fillText(endText, endX, height - 5);
+		const startWidth = ctx.measureText(startText).width;
+		const endWidth = ctx.measureText(endText).width;
+		const clampLeft = (left: number, labelWidth: number) =>
+			Math.max(LABEL_PADDING, Math.min(left, width - labelWidth - LABEL_PADDING));
+
+		let startLeft = clampLeft(startX - startWidth / 2, startWidth);
+		let endLeft = clampLeft(endX - endWidth / 2, endWidth);
+		if (startLeft + startWidth + LABEL_GAP > endLeft) {
+			const pairWidth = startWidth + LABEL_GAP + endWidth;
+			startLeft = clampLeft((startX + endX - pairWidth) / 2, pairWidth);
+			endLeft = startLeft + startWidth + LABEL_GAP;
+		}
+
+		ctx.fillText(startText, startLeft, height - 5);
+		ctx.fillText(endText, endLeft, height - 5);
+	}
+
+	private getHandlePositions(): { startX: number; endX: number } {
+		const { width } = this.canvas;
+		return {
+			startX: (this.startTime / this.duration) * width,
+			endX: (this.endTime / this.duration) * width
+		};
 	}
 
 	/**
@@ -256,7 +303,7 @@ export class AudioWaveformSelector {
 		this.canvas.addEventListener('mousedown', this.handleMouseDown);
 		this.canvas.addEventListener('mousemove', this.handleMouseMove);
 		this.canvas.addEventListener('mouseup', this.handleMouseUp);
-		this.canvas.addEventListener('mouseleave', this.handleMouseUp);
+		this.canvas.addEventListener('mouseleave', this.handleMouseLeave);
 
 		// Touch events for mobile
 		this.canvas.addEventListener('touchstart', this.handleTouchStart, { passive: false });
@@ -264,33 +311,33 @@ export class AudioWaveformSelector {
 		this.canvas.addEventListener('touchend', this.handleTouchEnd, { passive: false });
 	}
 
+	private getCanvasX(e: MouseEvent): number {
+		const rect = this.canvas.getBoundingClientRect();
+		return (e.clientX - rect.left) * (this.canvas.width / rect.width); // Handle canvas scaling
+	}
+
+	private getDragTypeAt(x: number): 'start' | 'end' | 'range' | null {
+		const { startX, endX } = this.getHandlePositions();
+		if (Math.min(Math.abs(x - startX), Math.abs(x - endX)) < HANDLE_HIT_RADIUS) {
+			// Pick the nearer handle so both stay reachable in a short selection.
+			return x <= (startX + endX) / 2 ? 'start' : 'end';
+		}
+		return x > startX && x < endX ? 'range' : null;
+	}
+
 	private handleMouseDown = (e: MouseEvent): void => {
 		if (!this.duration) {
 			return;
 		}
 
-		const rect = this.canvas.getBoundingClientRect();
-		const scaleX = this.canvas.width / rect.width; // Handle canvas scaling
-		const x = (e.clientX - rect.left) * scaleX;
-		const duration = this.duration;
-		const width = this.canvas.width;
-
-		const startX = (this.startTime / duration) * width;
-		const endX = (this.endTime / duration) * width;
-		const handleThreshold = 15; // Increased for easier grabbing
-
-		// Check which handle is clicked
-		if (Math.abs(x - startX) < handleThreshold) {
-			this.isDragging = true;
-			this.dragType = 'start';
-		} else if (Math.abs(x - endX) < handleThreshold) {
-			this.isDragging = true;
-			this.dragType = 'end';
-		} else if (x > startX && x < endX) {
-			this.isDragging = true;
-			this.dragType = 'range';
+		const x = this.getCanvasX(e);
+		this.dragType = this.getDragTypeAt(x);
+		this.isDragging = this.dragType !== null;
+		if (!this.isDragging) {
+			return;
 		}
 
+		this.dragOrigin = { x, start: this.startTime, end: this.endTime };
 		this.canvas.classList.remove('ait-cursor-default', 'ait-cursor-grab', 'ait-cursor-ew-resize');
 		this.canvas.classList.add('ait-cursor-grabbing');
 	};
@@ -300,53 +347,80 @@ export class AudioWaveformSelector {
 			return;
 		}
 
-		const rect = this.canvas.getBoundingClientRect();
-		const scaleX = this.canvas.width / rect.width; // Handle canvas scaling
-		const x = (e.clientX - rect.left) * scaleX;
-		const duration = this.duration;
-		const width = this.canvas.width;
-		const time = Math.max(0, Math.min((x / width) * duration, duration));
-
-		// Update cursor
+		const x = this.getCanvasX(e);
 		if (!this.isDragging) {
-			const startX = (this.startTime / duration) * width;
-			const endX = (this.endTime / duration) * width;
-			const handleThreshold = 15; // Match the mousedown threshold
-
-			if (Math.abs(x - startX) < handleThreshold || Math.abs(x - endX) < handleThreshold) {
-				this.canvas.classList.remove('ait-cursor-default', 'ait-cursor-grab', 'ait-cursor-grabbing');
-				this.canvas.classList.add('ait-cursor-ew-resize');
-			} else if (x > startX && x < endX) {
-				this.canvas.classList.remove('ait-cursor-default', 'ait-cursor-ew-resize', 'ait-cursor-grabbing');
-				this.canvas.classList.add('ait-cursor-grab');
-			} else {
-				this.canvas.classList.remove('ait-cursor-grab', 'ait-cursor-ew-resize', 'ait-cursor-grabbing');
+			const target = this.getDragTypeAt(x);
+			this.canvas.classList.remove(
+				'ait-cursor-default', 'ait-cursor-grab', 'ait-cursor-ew-resize', 'ait-cursor-grabbing'
+			);
+			if (target === null) {
 				this.canvas.classList.add('ait-cursor-default');
-			}
-		}
-
-		// Handle dragging
-		if (this.isDragging && this.dragType) {
-			if (this.dragType === 'start') {
-				this.startTime = Math.max(0, Math.min(time, this.endTime - 1));
-			} else if (this.dragType === 'end') {
-				this.endTime = Math.max(this.startTime + 1, Math.min(time, duration));
 			} else {
-				const range = this.endTime - this.startTime;
-				const center = time;
-				this.startTime = Math.max(0, center - range/2);
-				this.endTime = Math.min(duration, this.startTime + range);
-				if (this.endTime === duration) {
-					this.startTime = duration - range;
-				}
+				this.canvas.classList.add(target === 'range' ? 'ait-cursor-grab' : 'ait-cursor-ew-resize');
 			}
-
-			this.requestDraw();
-
-			if (this.onRangeChange) {
-				this.onRangeChange(this.startTime, this.endTime);
-			}
+			return;
 		}
+
+		const { start, end } = this.getDraggedRange(x);
+		if (start === this.startTime && end === this.endTime) {
+			return;
+		}
+		this.startTime = start;
+		this.endTime = end;
+		this.requestDraw();
+		this.onRangeChange?.(start, end);
+	};
+
+	/**
+	 * Drag in whole seconds to match the time fields, keeping the fractional end of the media reachable
+	 */
+	private getDraggedRange(x: number): { start: number; end: number } {
+		const { width } = this.canvas;
+		const { duration, dragOrigin: origin } = this;
+		const delta = ((x - origin.x) / width) * duration;
+		if (delta === 0) {
+			return { start: origin.start, end: origin.end };
+		}
+
+		if (this.dragType === 'range') {
+			const shift = Math.round(delta);
+			if (shift === 0) {
+				return { start: origin.start, end: origin.end };
+			}
+			// Rounding up can pass a fractional end before the pointer does.
+			if (origin.end + Math.max(delta, shift) >= duration) {
+				const start = Math.max(origin.start, Math.floor(duration - (origin.end - origin.start)));
+				return { start, end: duration };
+			}
+			const start = Math.max(0, origin.start + shift);
+			if (start === origin.start) {
+				return { start: origin.start, end: origin.end };
+			}
+			return { start, end: Math.max(start + 1, Math.floor(origin.end + start - origin.start)) };
+		}
+
+		const atStart = x <= EDGE_SNAP_WIDTH;
+		const atEnd = x >= width - EDGE_SNAP_WIDTH;
+		if (this.dragType === 'start') {
+			const latest = Math.max(0, Math.ceil(origin.end) - 1);
+			const target = atStart ? 0 : Math.round(origin.start + delta);
+			return { start: Math.max(0, Math.min(target, latest)), end: origin.end };
+		}
+
+		const target = origin.end + delta;
+		const lastSecond = Math.floor(duration);
+		const end = atEnd || target >= (lastSecond + duration) / 2
+			? duration
+			: Math.min(Math.round(target), lastSecond);
+		return { start: origin.start, end: Math.min(duration, Math.max(end, origin.start + 1)) };
+	}
+
+	private handleMouseLeave = (e: MouseEvent): void => {
+		// A fast drag can leave before a move event reaches the edge.
+		if (this.isDragging) {
+			this.handleMouseMove(e);
+		}
+		this.handleMouseUp();
 	};
 
 	private handleMouseUp = (): void => {
@@ -401,12 +475,15 @@ export class AudioWaveformSelector {
 	}
 
 	/**
-	 * Format time in MM:SS
+	 * Format time as M:SS, or H:MM:SS from one hour
 	 */
 	private formatTime(seconds: number): string {
-		const mins = Math.floor(seconds / 60);
-		const secs = Math.floor(seconds % 60);
-		return `${mins}:${secs.toString().padStart(2, '0')}`;
+		const hours = Math.floor(seconds / 3600);
+		const mins = Math.floor((seconds % 3600) / 60);
+		const secs = Math.floor(seconds % 60).toString().padStart(2, '0');
+		return hours > 0
+			? `${hours}:${mins.toString().padStart(2, '0')}:${secs}`
+			: `${mins}:${secs}`;
 	}
 
 	/**
